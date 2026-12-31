@@ -1,0 +1,134 @@
+namespace bruit.device
+
+pub extern service Native {
+    fn count() -> i32 = "bruit_device_count"
+    fn info(index: i32, mut name: [u8], mut inputs: u32, mut outputs: u32, mut rate: f64) -> i32 = "bruit_device_info"
+    fn open(index: i32, rate: u32, capacity: u32, channels: u32, capture: bool, mut handle: u64) -> i32 = "bruit_device_open"
+    fn start(handle: u64) -> i32 = "bruit_device_start"
+    fn active(handle: u64) -> i32 = "bruit_device_active"
+    fn close(handle: u64) -> i32 = "bruit_device_close"
+    fn write(handle: u64, samples: [f32]) -> u64 = "bruit_device_write"
+    fn read(handle: u64, mut samples: [f32]) -> u64 = "bruit_device_read"
+    fn stats(handle: u64, mut frames: u64, mut lost: u64, mut xruns: u64, mut clock: f64) = "bruit_device_stats"
+    fn fixture(capture: bool) -> i32 = "bruit_device_fixture"
+}
+
+@derive(Copy)
+pub enum Direction { Output, Input }
+
+@derive(Copy)
+pub enum State { Prepared, Running, Interrupted }
+
+pub struct Info {
+    pub index: i32,
+    pub name: str,
+    pub input_channels: u32,
+    pub output_channels: u32,
+    pub default_rate: f64,
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub callback_frames: u64,
+    pub dropped_frames: u64,
+    pub host_xruns: u64,
+    pub endpoint_time: f64,
+}
+
+pub linear struct Session {
+    handle: u64,
+    state: State,
+}
+
+@derive(Copy)
+pub struct DeviceError {
+    pub code: i32,
+}
+
+/// Enumerate endpoints available to the backend. Re-enumerate after closing
+/// an interrupted session because indices can change with device topology.
+pub fn devices() -> Vec<Info> needs { Native } fails { DeviceError } {
+    let count = Native.count()
+    if count < 0 { fail DeviceError { code: count } }
+    let result = Vec.with_capacity<Info>(count.to_u64())
+    let bytes = Vec.filled(4096, 0u8)
+    for i in 0..count.to_u64() {
+        let inputs = 0u32
+        let outputs = 0u32
+        let rate = 0.0f64
+        let n = Native.info(i.to_i32(), mut bytes, mut inputs, mut outputs, mut rate)
+        if n < 0 { fail DeviceError { code: n } }
+        let label = std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) catch { std.Malformed { .. } => "Unnamed audio device" }
+        result.push(Info { index: i.to_i32(), name: move label, input_channels: inputs,
+            output_channels: outputs, default_rate: rate })
+    }
+    move result
+}
+
+/// Open one endpoint. Index -1 selects the default for the direction.
+/// Supply a nonzero power-of-two ring capacity and one or two channels.
+/// The caller retains exclusive ownership until close succeeds.
+pub fn Session.open(index: i32, rate: u32, capacity: u32, channels: u32, direction: Direction) -> Session needs { Native } fails { DeviceError } {
+    let handle = 0u64
+    let code = Native.open(index, rate, capacity, channels, direction is .Input, mut handle)
+    if code != 0 { fail DeviceError { code: code } }
+    Session { handle: handle, state: .Prepared }
+}
+
+pub fn Session.start(mut session: Session) needs { Native } fails { DeviceError } {
+    if !(session.state is .Prepared) { fail DeviceError { code: -1 } }
+    let code = Native.start(session.handle)
+    if code != 0 {
+        session.state = .Interrupted
+        fail DeviceError { code: code }
+    }
+    session.state = .Running
+}
+
+pub fn Session.status(mut session: Session) -> State needs { Native } {
+    if session.state is .Running {
+        if Native.active(session.handle) != 1 { session.state = .Interrupted }
+    }
+    session.state
+}
+
+/// Submit complete interleaved frames. The return value counts frames, not samples.
+/// Pre-fill a playback ring before starting to avoid initial starvation.
+pub fn Session.write(mut session: Session, samples: [f32]) -> u64 needs { Native } {
+    if !(session.status() is .Prepared | .Running) { return 0 }
+    Native.write(session.handle, samples)
+}
+
+/// Drain captured frames, including frames queued immediately before device loss.
+pub fn Session.read(mut session: Session, mut samples: [f32]) -> u64 needs { Native } {
+    Native.read(session.handle, mut samples)
+}
+
+/// Read the independent callback counters and most recent endpoint clock. Host
+/// xruns count events. Dropped frames count ring overflow or starvation.
+pub fn Session.stats(session: Session) -> Stats needs { Native } {
+    let frames = 0u64
+    let lost = 0u64
+    let xruns = 0u64
+    let clock = 0.0f64
+    Native.stats(session.handle, mut frames, mut lost, mut xruns, mut clock)
+    Stats { callback_frames: frames, dropped_frames: lost, host_xruns: xruns, endpoint_time: clock }
+}
+
+/// Close waits for the native stream. Keep the session on backend failure.
+pub fn Session.close(move session: Session) -> Result<(), (Session, DeviceError)> needs { Native } {
+    let code = Native.close(session.handle)
+    if code != 0 {
+        session.state = .Interrupted
+        return .Err((move session, DeviceError { code: code }))
+    }
+    let Session { .. } = move session
+    .Ok(())
+}
+
+test "native input and output callbacks count losses without opening hardware" {
+    provide { Native } {
+        assert Native.fixture(false) == 0
+        assert Native.fixture(true) == 0
+    }
+}

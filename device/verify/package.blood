@@ -1,0 +1,5 @@
+Package {
+    name: "verify_device"
+    caps: [.Stdio]
+    deps: [Dep { name: "bruit.device", source: .Path { path: ".." }, allow_ffi: true }]
+}

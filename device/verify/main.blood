@@ -1,0 +1,11 @@
+namespace verify_device
+
+pub fn main() needs { std.sys.Stdio } fails { bruit.device.DeviceError, std.sys.IoError } {
+    provide { bruit.device.Native } {
+        let devices = bruit.device.devices()?
+        for i in 0..devices.len() {
+            let d = devices[i]
+            std.sys.Stdio.write_out("${d.index} ${d.name}  in=${d.input_channels} out=${d.output_channels}\n")?
+        }
+    }
+}
