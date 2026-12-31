@@ -1,0 +1,54 @@
+namespace bruit
+
+priv const PEAK_RADIUS: u64 = 16
+priv const PEAK_PHASES: u64 = 8
+priv const PEAK_WIDTH: u64 = PEAK_RADIUS * 2
+
+priv struct PeakDetector {
+    frames: Vec<Frame>,
+    weights: Vec<f64>,
+    cursor: u64,
+}
+
+priv fn sample_only_detector() -> PeakDetector {
+    PeakDetector { frames: [], weights: [], cursor: 0 }
+}
+
+priv fn prepare_peak_detector() -> PeakDetector {
+    let weights = Vec.filled(PEAK_WIDTH * PEAK_PHASES, 0.0f64)
+    for i in 1..PEAK_PHASES {
+        make_kernel(mut weights, i, PEAK_PHASES, PEAK_RADIUS, 1.0)
+    }
+    PeakDetector { frames: Vec.filled(PEAK_WIDTH, Frame.zero()), weights: move weights, cursor: 0 }
+}
+
+priv fn reset_peak_detector(mut detector: PeakDetector) {
+    detector.cursor = 0
+    for i in 0..detector.frames.len() { detector.frames[i] = Frame.zero() }
+}
+
+priv fn absolute_peak(x: Frame) -> f64 { std.num.max(x.left.abs(), x.right.abs()) }
+
+// Oversample to estimate peaks between samples as in ITU-R BS.1770-5,
+// Annex 2. Use the shared Blackman-sinc kernel at eight phases.
+priv fn detect_peak(mut detector: PeakDetector, x: Frame) -> f64 {
+    if detector.frames.len() == 0 { return absolute_peak(x) }
+    detector.frames[detector.cursor] = x
+    detector.cursor = (detector.cursor + 1) % PEAK_WIDTH
+    let center = (detector.cursor + PEAK_RADIUS - 1) % PEAK_WIDTH
+    let peak = absolute_peak(detector.frames[center])
+    for phase in 1..PEAK_PHASES {
+        let left = 0.0
+        let right = 0.0
+        let at = detector.cursor
+        for tap in 0..PEAK_WIDTH {
+            let k = detector.weights[phase * PEAK_WIDTH + tap]
+            let frame = detector.frames[at]
+            left += k * frame.left
+            right += k * frame.right
+            at = (at + 1) % PEAK_WIDTH
+        }
+        peak = std.num.max(peak, std.num.max(left.abs(), right.abs()))
+    }
+    peak
+}

@@ -7,6 +7,7 @@ priv struct Peak {
 }
 
 pub struct Limiter {
+    detector: PeakDetector,
     frames: Vec<Frame>,
     peaks: Vec<Peak>,
     ceiling: f64,
@@ -24,15 +25,28 @@ pub struct Limiter {
 /// look-ahead window can reduce the gain immediately. The prepared state
 /// accepts finite samples.
 pub fn Limiter.prepare(rate: u32, look_ahead_frames: u32, ceiling: f64, release_seconds: f64) -> Option<Limiter> {
+    prepare_limiter(rate, look_ahead_frames.to_u64(), ceiling, release_seconds, false)
+}
+
+/// Estimate inter-sample peaks with a prepared oversampling detector.
+/// The mode adds 32 frames of look-ahead and reserves 0.35 dB of headroom
+/// for the reconstruction estimate and the changing gain envelope.
+pub fn Limiter.prepare_true_peak(rate: u32, look_ahead_frames: u32, ceiling: f64, release_seconds: f64) -> Option<Limiter> {
+    prepare_limiter(rate, look_ahead_frames.to_u64(), ceiling, release_seconds, true)
+}
+
+priv fn prepare_limiter(rate: u32, look_ahead_frames: u64, ceiling: f64, release_seconds: f64, true_peak: bool) -> Option<Limiter> {
     if rate == 0 || ceiling <= 0.0 || !std.f64.is_finite(ceiling)
         || release_seconds < 0.0 || !std.f64.is_finite(release_seconds) { return .None }
-    let size = look_ahead_frames.to_u64() + 1
+    let size = look_ahead_frames + (if true_peak { 2 * PEAK_RADIUS } else { 0 }) + 1
+    let limit = if true_peak { ceiling * std.f64.pow(10.0, -0.35 / 20.0) } else { ceiling }
     let coefficient = if release_seconds == 0.0 { 0.0 } else {
         std.f64.exp(-1.0 / (release_seconds * rate.to_f64()))
     }
     .Some(Limiter {
+        detector: if true_peak { prepare_peak_detector() } else { sample_only_detector() },
         frames: Vec.filled(size, Frame.zero()), peaks: Vec.filled(size, Peak { slot: 0, level: 0.0 }),
-        ceiling: ceiling, release: coefficient, gain: 1.0, cursor: 0, first: 0,
+        ceiling: limit, release: coefficient, gain: 1.0, cursor: 0, first: 0,
         count: 0, remaining: 0, draining: false,
     })
 }
@@ -51,7 +65,7 @@ priv fn limiter_step(mut l: Limiter, x: Frame) -> Frame {
         l.first = (l.first + 1) % size
         l.count -= 1
     }
-    let level = std.num.max(x.left.abs(), x.right.abs())
+    let level = detect_peak(mut l.detector, x)
     while l.count != 0 {
         let back = (l.first + l.count - 1) % size
         if l.peaks[back].level > level { break }
@@ -90,6 +104,7 @@ pub fn Limiter.drain(mut l: Limiter, mut output: [Frame]) -> u64 {
 }
 
 pub fn Limiter.reset(mut l: Limiter) {
+    reset_peak_detector(mut l.detector)
     for i in 0..l.frames.len() { l.frames[i] = Frame.zero() }
     l.cursor = 0
     l.first = 0

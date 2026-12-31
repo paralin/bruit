@@ -1,0 +1,75 @@
+namespace bruit
+
+priv fn sinc(x: f64) -> f64 {
+    if x == 0.0 { 1.0 } else {
+        let angle = std.f64.PI * x
+        std.f64.sin(angle) / angle
+    }
+}
+
+// Independent 16x Lanczos reference with a wider window.
+priv fn reconstructed_peak(samples: [Frame]) -> f64 {
+    let peak = 0.0f64
+    for i in 0..samples.len() {
+        peak = std.num.max(peak, std.num.max(samples[i].left.abs(), samples[i].right.abs()))
+        for phase in 1..16 {
+            let left = 0.0
+            let right = 0.0
+            for tap in 0..128 {
+                let at = i.to_i64() + tap.to_i64() - 63
+                if at >= 0 && at.to_u64() < samples.len() {
+                    let x = tap.to_f64() - 63.0 - phase.to_f64() / 16.0
+                    let w = sinc(x) * sinc(x / 64.0)
+                    left += samples[at.to_u64()].left * w
+                    right += samples[at.to_u64()].right * w
+                }
+            }
+            peak = std.num.max(peak, std.num.max(left.abs(), right.abs()))
+        }
+    }
+    peak
+}
+
+@budget(max_heap_allocs: 0)
+priv fn process_true_peak(mut limiter: Limiter, input: [Frame], mut output: [Frame]) -> u64 {
+    limiter.process(input, mut output)
+}
+
+test "true-peak mode contains an inter-sample tone and a block-edge burst" {
+    let ceiling = 0.7
+    let .Some(sample) = Limiter.prepare(48000, 6, ceiling, 0.010) else {
+        assert false
+        return
+    }
+    let .Some(estimated) = Limiter.prepare_true_peak(48000, 6, ceiling, 0.010) else {
+        assert false
+        return
+    }
+    assert estimated.latency_frames() >= sample.latency_frames()
+    let input = Vec.filled(512, Frame.zero())
+    for i in 64..448 {
+        let t = (i % 4).to_f64() * std.f64.PI * 0.5 + std.f64.PI * 0.25
+        input[i] = Frame { left: 0.9 * std.f64.sin(t), right: 0.0 }
+    }
+    input[255].right = 0.69
+    input[256].right = 0.69
+    let output = Vec.filled(512, Frame.zero())
+    let part = Vec.filled(256, Frame.zero())
+    let block = Vec.filled(256, Frame.zero())
+    assert process_true_peak(mut sample, input, mut output) == 512
+    assert reconstructed_peak(output) > ceiling * 1.1
+    assert process_true_peak(mut estimated, input, mut output) == 512
+    assert reconstructed_peak(output) <= ceiling * std.f64.pow(10.0, 0.1 / 20.0)
+    assert reconstructed_peak(output) > ceiling * 0.9
+    estimated.reset()
+    for k in 0..2 {
+        for i in 0..256 { block[i] = input[k * 256 + i] }
+        assert process_true_peak(mut estimated, block, mut part) == 256
+        for i in 0..256 {
+            assert part[i].left.to_bits() == output[k * 256 + i].left.to_bits()
+            assert part[i].right.to_bits() == output[k * 256 + i].right.to_bits()
+        }
+    }
+    assert estimated.drain(mut part) == estimated.latency_frames()
+    assert estimated.drain(mut part) == 0
+}

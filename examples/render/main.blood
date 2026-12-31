@@ -33,14 +33,17 @@ priv fn render_limiter(mut limiter: bruit.Limiter, input: [bruit.Frame], mut out
     true
 }
 
-priv fn limiter_fixture(block_size: u64) -> bool {
-    let .Some(limiter) = bruit.Limiter.prepare(48000, 96, 0.5, 0.020) else { return false }
+priv fn limiter_fixture(block_size: u64, true_peak: bool) -> bool {
+    let prepared = if true_peak { bruit.Limiter.prepare_true_peak(48000, 32, 0.5, 0.020) }
+        else { bruit.Limiter.prepare(48000, 96, 0.5, 0.020) }
+    let .Some(limiter) = move prepared else { return false }
     let input = Vec.filled(block_size, bruit.Frame { left: 0.25, right: 0.0 })
     let output = Vec.filled(block_size, bruit.Frame.zero())
     input[block_size - 1] = bruit.Frame { left: 0.9, right: -1.0 }
     if !render_limiter(mut limiter, input, mut output, 2880000 / block_size) { return false }
-    if limiter.drain(mut output) != 96 { return false }
-    output[95].right.abs() <= 0.500000001
+    let delay = limiter.latency_frames()
+    if limiter.drain(mut output) != delay { return false }
+    output[delay - 1].right.abs() <= 0.500000001
 }
 
 @budget(max_heap_allocs: 0)
@@ -109,9 +112,13 @@ pub fn composition() -> u8 {
     if routing_fixture(128) && routing_fixture(256) { 0 } else { 1 }
 }
 
+pub fn true_peak() -> u8 {
+    if limiter_fixture(128, true) && limiter_fixture(256, true) { 0 } else { 1 }
+}
+
 pub fn main() -> u8 {
     for size in [128u64, 256u64] {
-        if !filter_fixture(size, false) || !filter_fixture(size, true) || !limiter_fixture(size)
+        if !filter_fixture(size, false) || !filter_fixture(size, true) || !limiter_fixture(size, false)
             || !resampler_fixture(size) { return 1 }
     }
     if !fft_fixture(512) || !fft_fixture(1024) { return 1 }
