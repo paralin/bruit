@@ -1,0 +1,161 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn route(mut mix: Mix, input: [Frame], mut output: [Frame]) -> u64 {
+    mix.process(input, mut output)
+}
+
+test "parallel routes align an impulse at both block sizes and drain a short input" {
+    for size in [128u64, 256u64] {
+        let .Some(limiter) = Limiter.prepare(48000, 4, 4.0, 0.0) else { assert false
+            return }
+        let stages = Vec.new<Processor>()
+        stages.push(Processor.Limiter(move limiter))
+        let .Some(wet) = Chain.prepare(move stages) else { assert false
+            return }
+        let .Some(dry) = Chain.prepare([]) else { assert false
+            return }
+        let paths = Vec.new<Chain>()
+        paths.push(move dry)
+        paths.push(move wet)
+        let .Some(mix) = Mix.prepare(move paths) else { assert false
+            return }
+        let input = Vec.filled(size, Frame.zero())
+        let output = Vec.filled(size, Frame.zero())
+        input[0] = Frame { left: 0.25, right: -0.5 }
+        assert mix.latency_frames() == 4
+        assert mix.tail() is .Finite(4)
+        assert route(mut mix, input, mut output) == size
+        for i in 0..size {
+            let left: f64 = if i == 4 { 0.5 } else { 0.0 }
+            let right: f64 = if i == 4 { -1.0 } else { 0.0 }
+            assert output[i].left == left && output[i].right == right
+        }
+        mix.reset()
+        let i = 0u64
+        let short = [Frame.zero()]
+        let empty = Vec.new<Frame>()
+        assert route(mut mix, input, mut empty) == 0
+        assert route(mut mix, input, mut short) == 1
+        assert short[0].left == 0.0
+        while mix.drain(mut short) != 0 {
+            i += 1
+            assert short[0].left == output[i].left
+            assert short[0].right == output[i].right
+        }
+        assert i == 4
+        assert route(mut mix, input, mut output) == 0
+    }
+}
+
+test "series routing preserves the accumulated latency and tail" {
+    let .Some(gain) = Gain.prepare(6.020599913279624, true) else { assert false
+        return }
+    let .Some(unity) = Gain.prepare(0.0, false) else { assert false
+        return }
+    let x = Frame { left: 0.25, right: -0.5 }
+    assert unity.apply(x).left == 0.25 && unity.apply(x).right == -0.5
+    assert (gain.apply(x).left + 0.5).abs() < 1.0e-12
+    assert (gain.apply(x).right - 1.0).abs() < 1.0e-12
+    let .Some(first) = Limiter.prepare(48000, 2, 4.0, 0.0) else { assert false
+        return }
+    let .Some(second) = Limiter.prepare(48000, 3, 4.0, 0.0) else { assert false
+        return }
+    let stages = Vec.new<Processor>()
+    stages.push(Processor.Gain(gain))
+    stages.push(Processor.Limiter(move first))
+    stages.push(Processor.Limiter(move second))
+    let .Some(chain) = Chain.prepare(move stages) else { assert false
+        return }
+    assert chain.latency_frames() == 5
+    assert chain.tail() is .Finite(5)
+    let input = [x]
+    let output = [Frame.zero()]
+    assert chain.process(input, mut output) == 1
+    assert output[0].left == 0.0
+    for i in 0..4 {
+        assert chain.drain(mut output) == 1
+        assert output[0].left == 0.0
+    }
+    assert chain.drain(mut output) == 1
+    assert (output[0].left + 0.5).abs() < 1.0e-12
+    assert chain.drain(mut output) == 0
+    let .Some(filter) = Filter.low_pass(48000, 4000.0, 0.7071067811865475) else { assert false
+        return }
+    let filtered = Vec.new<Processor>()
+    filtered.push(Processor.Filter(move filter))
+    let .Some(infinite) = Chain.prepare(move filtered) else { assert false
+        return }
+    assert infinite.tail() is .Infinite
+    assert infinite.drain(mut output) == 0
+    infinite.reset()
+    assert infinite.process(input, mut output) == 1
+    assert infinite.drain(mut output) == 1
+    assert infinite.drain(mut output) == 1
+}
+
+test "composed gain filter and limiter match manual lanes across irregular blocks" {
+    let .Some(gain) = Gain.prepare(-6.0, false) else {
+        assert false
+        return
+    }
+    let .Some(filter) = Filter.low_pass(48000, 4000.0, 0.7071067811865475) else {
+        assert false
+        return
+    }
+    let .Some(limiter) = Limiter.prepare(48000, 3, 0.5, 0.01) else {
+        assert false
+        return
+    }
+    let .Some(reference_filter) = Filter.low_pass(48000, 4000.0, 0.7071067811865475) else {
+        assert false
+        return
+    }
+    let .Some(reference_limiter) = Limiter.prepare(48000, 3, 0.5, 0.01) else {
+        assert false
+        return
+    }
+    let stages = Vec.new<Processor>()
+    stages.push(Processor.Gain(gain))
+    stages.push(Processor.Filter(move filter))
+    stages.push(Processor.Limiter(move limiter))
+    let .Some(wet) = Chain.prepare(move stages) else {
+        assert false
+        return
+    }
+    let .Some(dry) = Chain.prepare([]) else {
+        assert false
+        return
+    }
+    let paths = Vec.new<Chain>()
+    paths.push(move dry)
+    paths.push(move wet)
+    let .Some(mix) = Mix.prepare(move paths) else {
+        assert false
+        return
+    }
+    let signal = Vec.filled(259, Frame.zero())
+    for i in 0..259 {
+        signal[i] = Frame { left: std.f64.sin(i.to_f64() * 0.63), right: std.f64.cos(i.to_f64() * 0.37) }
+    }
+    let scaled = Vec.filled(259, Frame.zero())
+    let filtered = Vec.filled(259, Frame.zero())
+    let limited = Vec.filled(259, Frame.zero())
+    for i in 0..259 { scaled[i] = gain.apply(signal[i]) }
+    assert reference_filter.process(scaled, mut filtered) == 259
+    assert reference_limiter.process(filtered, mut limited) == 259
+    let offset = 0u64
+    for size in [3u64, 128u64, 1u64, 127u64] {
+        let input = Vec.filled(size, Frame.zero())
+        let output = Vec.filled(size, Frame.zero())
+        for i in 0..size { input[i] = signal[offset + i] }
+        assert route(mut mix, input, mut output) == size
+        for i in 0..size {
+            let j = offset + i
+            let delayed = if j < 3 { Frame.zero() } else { signal[j - 3] }
+            assert output[i].left.to_bits() == (delayed.left + limited[j].left).to_bits()
+            assert output[i].right.to_bits() == (delayed.right + limited[j].right).to_bits()
+        }
+        offset += size
+    }
+}

@@ -125,7 +125,7 @@ priv fn Section.step(mut s: Section, x: Frame) -> Frame {
     y
 }
 
-priv fn Filter.step(mut filter: Filter, x: Frame) -> Frame {
+priv fn filter_step(mut filter: Filter, x: Frame) -> Frame {
     let value = x
     for k in 0..filter.sections.len() { value = filter.sections[k].step(value) }
     value
@@ -134,7 +134,7 @@ priv fn Filter.step(mut filter: Filter, x: Frame) -> Frame {
 /// Process the prefix fitting both slices. The caller retains any unconsumed input.
 pub fn Filter.process(mut filter: Filter, input: [Frame], mut output: [Frame]) -> u64 {
     let frames = std.num.min(input.len(), output.len())
-    for i in 0..frames { output[i] = filter.step(input[i]) }
+    for i in 0..frames { output[i] = filter_step(mut filter, input[i]) }
     frames
 }
 
@@ -142,11 +142,11 @@ pub fn Filter.process(mut filter: Filter, input: [Frame], mut output: [Frame]) -
 /// Samples near the ends include the resulting startup transient.
 pub fn Filter.zero_phase(mut filter: Filter, mut samples: [Frame]) {
     filter.reset()
-    for i in 0..samples.len() { samples[i] = filter.step(samples[i]) }
+    for i in 0..samples.len() { samples[i] = filter_step(mut filter, samples[i]) }
     filter.reset()
     for i in 0..samples.len() {
         let j = samples.len() - 1 - i
-        samples[j] = filter.step(samples[j])
+        samples[j] = filter_step(mut filter, samples[j])
     }
     filter.reset()
 }

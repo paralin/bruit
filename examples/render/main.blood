@@ -79,6 +79,36 @@ priv fn resampler_fixture(block_size: u64) -> bool {
     render_resampler(mut converter, input, mut output)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn render_routing(mut mix: bruit.Mix, input: [bruit.Frame], mut output: [bruit.Frame], blocks: u64) -> bool {
+    for i in 0..blocks { if mix.process(input, mut output) != input.len() { return false } }
+    true
+}
+
+priv fn routing_fixture(block_size: u64) -> bool {
+    let .Some(gain) = bruit.Gain.prepare(-6.0, false) else { return false }
+    let .Some(filter) = bruit.Filter.low_pass(48000, 4000.0, 0.7071067811865475) else { return false }
+    let .Some(limiter) = bruit.Limiter.prepare(48000, 32, 0.5, 0.020) else { return false }
+    let stages = Vec.new<bruit.Processor>()
+    stages.push(bruit.Processor.Gain(gain))
+    stages.push(bruit.Processor.Filter(move filter))
+    stages.push(bruit.Processor.Limiter(move limiter))
+    let .Some(wet) = bruit.Chain.prepare(move stages) else { return false }
+    let .Some(dry) = bruit.Chain.prepare([]) else { return false }
+    let paths = Vec.new<bruit.Chain>()
+    paths.push(move dry)
+    paths.push(move wet)
+    let .Some(mix) = bruit.Mix.prepare(move paths) else { return false }
+    let input = Vec.filled(block_size, bruit.Frame { left: 0.25, right: 0.0 })
+    let output = Vec.filled(block_size, bruit.Frame.zero())
+    render_routing(mut mix, input, mut output, 2880000 / block_size)
+        && output[block_size - 1].left > 0.25 && output[block_size - 1].right == 0.0
+}
+
+pub fn composition() -> u8 {
+    if routing_fixture(128) && routing_fixture(256) { 0 } else { 1 }
+}
+
 pub fn main() -> u8 {
     for size in [128u64, 256u64] {
         if !filter_fixture(size, false) || !filter_fixture(size, true) || !limiter_fixture(size)

@@ -1,0 +1,238 @@
+namespace bruit
+
+@derive(Copy)
+pub struct Gain {
+    factor: f64,
+}
+
+/// Convert dB to sample amplitude using the field-quantity definition,
+/// gain = 10^(dB/20). Inverting polarity negates the factor.
+pub fn Gain.prepare(db: f64, inverted: bool) -> Option<Gain> {
+    if !std.f64.is_finite(db) { return .None }
+    let amplitude = std.f64.pow(10.0, db / 20.0)
+    if !std.f64.is_finite(amplitude) { return .None }
+    .Some(Gain { factor: if inverted { -amplitude } else { amplitude } })
+}
+
+pub fn Gain.apply(g: Gain, x: Frame) -> Frame {
+    Frame { left: x.left * g.factor, right: x.right * g.factor }
+}
+
+pub enum Processor {
+    Gain(Gain),
+    Filter(Filter),
+    Limiter(Limiter),
+}
+
+priv fn processor_step(mut stage: Processor, x: Frame) -> Frame {
+    match move stage {
+        .Gain(g) => {
+            stage = .Gain(g)
+            g.apply(x)
+        }
+        .Filter(f) => {
+            let y = filter_step(mut f, x)
+            stage = .Filter(move f)
+            y
+        }
+        .Limiter(l) => {
+            let y = limiter_step(mut l, x)
+            stage = .Limiter(move l)
+            y
+        }
+    }
+}
+
+priv fn processor_reset(mut stage: Processor) {
+    match move stage {
+        .Gain(g) => stage = .Gain(g),
+        .Filter(f) => {
+            f.reset()
+            stage = .Filter(move f)
+        }
+        .Limiter(l) => {
+            l.reset()
+            stage = .Limiter(move l)
+        }
+    }
+}
+
+priv fn processor_timing(stage: Processor) -> (u64, Tail) {
+    match stage {
+        .Gain(_) => (0, .Finite(0)),
+        .Filter(f) => (f.latency_frames(), f.tail()),
+        .Limiter(l) => (l.latency_frames(), l.tail()),
+    }
+}
+
+@derive(Copy)
+priv enum Run {
+    Fresh,
+    Active,
+    Ending(Tail),
+}
+
+priv fn drain_count(mut run: Run, tail: Tail, available: u64) -> u64 {
+    if available == 0 { return 0 }
+    let remaining = match run {
+        .Fresh => Tail.Finite(0),
+        .Active => tail,
+        .Ending(left) => left,
+    }
+    match remaining {
+        .Infinite => {
+            run = .Ending(.Infinite)
+            available
+        }
+        .Finite(left) => {
+            let take = std.num.min(left, available)
+            run = .Ending(.Finite(left - take))
+            take
+        }
+    }
+}
+
+priv fn add_tail(a: Tail, b: Tail) -> Tail {
+    if a is .Finite(left) && b is .Finite(right) {
+        if right <= std.u64.MAX - left { return .Finite(left + right) }
+    }
+    .Infinite
+}
+
+priv fn max_tail(a: Tail, b: Tail) -> Tail {
+    if a is .Finite(left) && b is .Finite(right) { return .Finite(std.num.max(left, right)) }
+    .Infinite
+}
+
+pub struct Chain {
+    stages: Vec<Processor>,
+    latency: u64,
+    tail: Tail,
+    run: Run,
+}
+
+/// Take ownership of the stages and start them at rest. An empty chain passes
+/// its input through. A finite tail includes output latency.
+pub fn Chain.prepare(move stages: Vec<Processor>) -> Option<Chain> {
+    let latency = 0u64
+    let tail = Tail.Finite(0)
+    for i in 0..stages.len() {
+        let (delay, end) = processor_timing(stages[i])
+        if delay > std.u64.MAX - latency { return .None }
+        latency += delay
+        tail = add_tail(tail, end)
+        processor_reset(mut stages[i])
+    }
+    .Some(Chain { stages: move stages, latency: latency, tail: tail, run: .Fresh })
+}
+
+pub fn Chain.latency_frames(chain: Chain) -> u64 { chain.latency }
+
+pub fn Chain.tail(chain: Chain) -> Tail { chain.tail }
+
+priv fn chain_step(mut chain: Chain, x: Frame) -> Frame {
+    let value = x
+    for i in 0..chain.stages.len() { value = processor_step(mut chain.stages[i], value) }
+    value
+}
+
+pub fn Chain.reset(mut chain: Chain) {
+    for i in 0..chain.stages.len() { processor_reset(mut chain.stages[i]) }
+    chain.run = .Fresh
+}
+
+/// Process the shared prefix. After draining, reset to start another stream.
+pub fn Chain.process(mut chain: Chain, input: [Frame], mut output: [Frame]) -> u64 {
+    if chain.run is .Ending(_) { return 0 }
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = chain_step(mut chain, input[i]) }
+    if n != 0 { chain.run = .Active }
+    n
+}
+
+/// Continue on silence. With an infinite tail, the caller chooses when to stop.
+pub fn Chain.drain(mut chain: Chain, mut output: [Frame]) -> u64 {
+    let n = drain_count(mut chain.run, chain.tail, output.len())
+    for i in 0..n { output[i] = chain_step(mut chain, Frame.zero()) }
+    n
+}
+
+priv struct Route {
+    chain: Chain,
+    delay: Vec<Frame>,
+    cursor: u64,
+}
+
+pub struct Mix {
+    routes: Vec<Route>,
+    latency: u64,
+    tail: Tail,
+    run: Run,
+}
+
+/// Align prepared chains at the greatest reported latency and sum in path order.
+/// An empty mix emits silence. Each path can include a gain stage to set its level.
+pub fn Mix.prepare(move paths: Vec<Chain>) -> Option<Mix> {
+    let latency = 0u64
+    for i in 0..paths.len() { latency = std.num.max(latency, paths[i].latency) }
+    let tail = Tail.Finite(0)
+    let routes = Vec.with_capacity<Route>(paths.len())
+    // Pop from the end. The summing loop visits the resulting routes in original order.
+    while paths.len() != 0 {
+        let chain = paths.pop() catch { NotFound => return .None }
+        let n = latency - chain.latency
+        tail = max_tail(tail, add_tail(chain.tail, .Finite(n)))
+        chain.reset()
+        routes.push(Route { chain: move chain, delay: Vec.filled(n, Frame.zero()), cursor: 0 })
+    }
+    .Some(Mix { routes: move routes, latency: latency, tail: tail, run: .Fresh })
+}
+
+pub fn Mix.latency_frames(mix: Mix) -> u64 { mix.latency }
+
+pub fn Mix.tail(mix: Mix) -> Tail { mix.tail }
+
+priv fn route_step(mut route: Route, x: Frame) -> Frame {
+    let value = chain_step(mut route.chain, x)
+    if route.delay.len() == 0 { return value }
+    let at = route.cursor
+    let delayed = route.delay[at]
+    route.delay[at] = value
+    route.cursor = if at + 1 == route.delay.len() { 0 } else { at + 1 }
+    delayed
+}
+
+priv fn mix_step(mut mix: Mix, x: Frame) -> Frame {
+    let y = Frame.zero()
+    for i in 0..mix.routes.len() {
+        let value = route_step(mut mix.routes[mix.routes.len() - 1 - i], x)
+        y.left += value.left
+        y.right += value.right
+    }
+    y
+}
+
+priv fn route_reset(mut route: Route) {
+    route.chain.reset()
+    for j in 0..route.delay.len() { route.delay[j] = Frame.zero() }
+    route.cursor = 0
+}
+
+pub fn Mix.reset(mut mix: Mix) {
+    for i in 0..mix.routes.len() { route_reset(mut mix.routes[i]) }
+    mix.run = .Fresh
+}
+
+pub fn Mix.process(mut mix: Mix, input: [Frame], mut output: [Frame]) -> u64 {
+    if mix.run is .Ending(_) { return 0 }
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = mix_step(mut mix, input[i]) }
+    if n != 0 { mix.run = .Active }
+    n
+}
+
+pub fn Mix.drain(mut mix: Mix, mut output: [Frame]) -> u64 {
+    let n = drain_count(mut mix.run, mix.tail, output.len())
+    for i in 0..n { output[i] = mix_step(mut mix, Frame.zero()) }
+    n
+}
