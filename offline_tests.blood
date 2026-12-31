@@ -1,0 +1,19 @@
+namespace bruit
+
+test "reflected zero-phase filtering keeps a constant at the edge and removes DC" {
+    let .Some(low) = Filter.butterworth(48000, 2, .LowPass(250.0)) else {
+        assert false
+        return
+    }
+    let .Some(high) = Filter.butterworth(48000, 2, .HighPass(250.0)) else {
+        assert false
+        return
+    }
+    let signal = Vec.filled(512, Frame { left: 0.25, right: -0.5 })
+    low.zero_phase_reflected(mut signal)
+    assert (signal[0].left - 0.25).abs() < 1.0e-10
+    assert (signal[511].right + 0.5).abs() < 1.0e-10
+    high.zero_phase_reflected(mut signal)
+    assert signal[0].left.abs() < 1.0e-10
+    assert signal[511].right.abs() < 1.0e-10
+}

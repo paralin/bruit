@@ -1,0 +1,45 @@
+namespace bruit
+
+priv fn settled_section(mut section: Section, x: Frame) -> Frame {
+    let t = section.target
+    let gain = (t.b0 + t.b1 + t.b2) / (1.0 + t.a1 + t.a2)
+    let y = frame_scale(x, gain)
+    section.z1 = frame_sub(y, frame_scale(x, t.b0))
+    section.z2 = frame_sub(frame_scale(x, t.b2), frame_scale(y, t.a2))
+    y
+}
+
+priv fn settle_filter(mut filter: Filter, first: Frame) {
+    let x = first
+    for i in 0..filter.sections.len() { x = settled_section(mut filter.sections[i], x) }
+}
+
+/// Forward/backward filtering with odd reflection and step-steady boundary
+/// states. This offline method allocates one extended buffer. It agrees with
+/// the standard SOS padding convention for the same section count.
+pub fn Filter.zero_phase_reflected(mut filter: Filter, mut samples: [Frame]) {
+    let n = samples.len()
+    if n == 0 { return }
+    let sections = filter.sections.len()
+    let first_order = 0u64
+    for i in 0..sections {
+        let t = filter.sections[i].target
+        if t.a2 == 0.0 && t.b2 == 0.0 { first_order += 1 }
+    }
+    let pad = std.num.min(n - 1, 3 * (2 * sections + 1 - first_order))
+    let buffer = Vec.filled(n + 2 * pad, Frame.zero())
+    for i in 0..pad {
+        buffer[i] = frame_sub(frame_scale(samples[0], 2.0), samples[pad - i])
+        buffer[pad + n + i] = frame_sub(frame_scale(samples[n - 1], 2.0), samples[n - 2 - i])
+    }
+    for i in 0..n { buffer[i + pad] = samples[i] }
+    settle_filter(mut filter, buffer[0])
+    for i in 0..buffer.len() { buffer[i] = filter_step(mut filter, buffer[i]) }
+    settle_filter(mut filter, buffer[buffer.len() - 1])
+    for i in 0..buffer.len() {
+        let j = buffer.len() - 1 - i
+        buffer[j] = filter_step(mut filter, buffer[j])
+    }
+    for i in 0..n { samples[i] = buffer[i + pad] }
+    filter.reset()
+}

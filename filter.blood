@@ -89,20 +89,29 @@ pub fn BiquadTarget.prepare(rate: u32, cutoff: f64, q: f64, kind: Biquad) -> Opt
             section(1.0 + alpha * gain, a1, 1.0 - alpha * gain,
                 1.0 + alpha / gain, a1, 1.0 - alpha / gain)
         }
-        .LowShelf(db) => shelf(db, c, sine, false),
-        .HighShelf(db) => shelf(db, c, sine, true),
+        .LowShelf(db) => shelf(db, c, sine, 1.0, false),
+        .HighShelf(db) => shelf(db, c, sine, 1.0, true),
     }
     if !stable(stage) { return .None }
     .Some(stage.target)
 }
 
-priv fn shelf(db: f64, cosine: f64, sine: f64, high: bool) -> Section {
+/// Prepare a monotonic RBJ shelf with slope between zero and one.
+pub fn Filter.shelf(rate: u32, cutoff: f64, db: f64, slope: f64, high: bool) -> Option<Filter> {
+    if !valid_cutoff(rate, cutoff) || !(slope > 0.0 && slope <= 1.0) { return .None }
+    let angle = std.f64.TAU * cutoff / rate.to_f64()
+    let stage = shelf(db, std.f64.cos(angle), std.f64.sin(angle), slope, high)
+    if !stable(stage) { return .None }
+    .Some(Filter { sections: Vec.filled(1, stage) })
+}
+
+priv fn shelf(db: f64, cosine: f64, sine: f64, slope: f64, high: bool) -> Section {
     let a = std.f64.pow(10.0, db / 40.0)
     let c = if high { -cosine } else { cosine }
     let sign = if high { -1.0 } else { 1.0 }
     let p = a + 1.0
     let m = a - 1.0
-    let r = std.f64.sqrt(2.0 * a) * sine
+    let r = std.f64.sqrt((a * a + 1.0) * (1.0 / slope - 1.0) + 2.0 * a) * sine
     section(a * (p - m * c + r), sign * 2.0 * a * (m - p * c), a * (p - m * c - r),
         p + m * c + r, -sign * 2.0 * (m + p * c), p + m * c - r)
 }
