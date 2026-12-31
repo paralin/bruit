@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           blood --version
-          blood fmt --check
+          git diff-tree --check HEAD
           blood check
           blood lint
           blood test --release --timeout 30
@@ -49,7 +49,7 @@ jobs:
         run: |
           brew list portaudio >/dev/null 2>&1 || brew install portaudio
           cd device
-          blood fmt --check
+          git diff-tree --check HEAD
           blood check
           blood lint
           blood test --release --timeout 30
