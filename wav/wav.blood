@@ -1,0 +1,238 @@
+namespace bruit.wav
+
+priv const HEADER: u64 = 44
+priv const BLOCK: u64 = 4096
+priv const OUTPUT_ALIGN: u64 = 4
+
+pub struct Writer {
+    fd: std.os.Fd,
+    directory: str,
+    staged: str,
+    rate: u32,
+    frames: u64,
+    checkpoint_id: u64,
+    bytes: std.bytes.Bytes,
+}
+
+pub struct Reader {
+    fd: std.os.Fd,
+    info: Format,
+    data: u64,
+    frames: u64,
+    cursor: u64,
+    bytes: std.bytes.Bytes,
+}
+
+@derive(Copy)
+priv enum Sample { Pcm16, Pcm24, Pcm32, Float32 }
+
+@derive(Copy)
+priv struct Format {
+    rate: u32,
+    channels: u64,
+    width: u64,
+    align: u64,
+    encoding: Sample,
+}
+
+priv fn invalid() -> std.sys.IoError {
+    std.sys.io(.Invalid, "WAVE")
+}
+
+// RIFF WAVE PCM header from IBM/Microsoft, Multimedia Programming
+// Interface and Data Specifications 1.0, "Waveform Audio File Format".
+priv fn pcm_header(rate: u32, data: u32) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(HEADER)
+    bytes.push_str("RIFF")
+    bytes.push_u32_le(36 + data)
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(16)
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(2)
+    bytes.push_u32_le(rate)
+    bytes.push_u32_le(rate * 4)
+    bytes.push_u16_le(4)
+    bytes.push_u16_le(16)
+    bytes.push_str("data")
+    bytes.push_u32_le(data)
+    bytes
+}
+
+/// Start a stereo PCM16 writer in a new directory. Existing paths are refused.
+/// The public checkpoint is audio.wav. Scratch remains available for recovery
+/// if the writer is stopped or an operation fails.
+pub fn Writer.open(directory: str, rate: u32) -> Writer needs { std.sys.Fs } fails { std.sys.IoError } {
+    if rate == 0 || rate > std.u32.MAX / 4 { fail invalid() }
+    std.sys.Fs.create_dir_mode(directory, 448)?
+    let root = std.sys.Fs.resolve(directory)?
+    let staged = std.path.join(root, "recording.partial")
+    let fd = std.sys.Fs.open(staged, .ReadWriteCreateNew)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let header = pcm_header(rate, 0)
+    std.sys.Fs.write_all(fd, header.view_of())?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(root) catch { NotFound => fail invalid() }))?
+    Writer {
+        fd: move fd, directory: move root, staged: move staged, rate: rate,
+        frames: 0, checkpoint_id: 0, bytes: std.bytes.Bytes.with_capacity(BLOCK * OUTPUT_ALIGN),
+    }
+}
+
+priv fn pcm16(x: f64) -> u16 {
+    if !std.f64.is_finite(x) { return 0 }
+    let clamped = std.num.min(32767.0, std.num.max(-32768.0, std.f64.round(x * 32768.0)))
+    clamped.to_i32().to_u16()
+}
+
+/// Append up to the internal block capacity and return the number of staged frames.
+/// A failed append does not advance the staged length.
+pub fn Writer.append(mut w: Writer, input: [bruit.Frame]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = std.num.min(BLOCK, input.len())
+    if n == 0 { return 0 }
+    let limit = (std.u32.MAX.to_u64() - 36) / OUTPUT_ALIGN
+    if n > limit - w.frames { fail invalid() }
+    w.bytes.clear()
+    for i in 0..n {
+        w.bytes.push_u16_le(pcm16(input[i].left))
+        w.bytes.push_u16_le(pcm16(input[i].right))
+    }
+    let made = std.sys.Fs.write_at(w.fd, HEADER + w.frames * OUTPUT_ALIGN, w.bytes.view_of())?
+    if made != n * OUTPUT_ALIGN { fail invalid() }
+    w.frames += n
+    n
+}
+
+/// Publish a valid checkpoint only after its replacement file is synced.
+/// Success also syncs the directory entry. An error after rename may already
+/// have made the new complete snapshot visible, but never acknowledges it.
+pub fn Writer.checkpoint(mut w: Writer) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = w.frames * OUTPUT_ALIGN
+    let header = pcm_header(w.rate, data.to_u32())
+    std.sys.Fs.truncate(w.fd, HEADER + data)?
+    if std.sys.Fs.write_at(w.fd, 0, header.view_of())? != HEADER { fail invalid() }
+    // Create a private snapshot. Fs uses a cloned file where supported and a
+    // bounded streaming copy otherwise. The previous audio.wav stays visible.
+    let id = w.checkpoint_id
+    if id == std.u64.MAX { fail invalid() }
+    w.checkpoint_id += 1
+    let temp = std.path.join(w.directory, "checkpoint-${id}.partial")
+    let n = std.sys.Fs.copy_file_with(w.staged, temp, .{ overwrite: .FailIfExists })?
+    errdefer { std.sys.Fs.remove(temp) ?? () }
+    if n != HEADER + data { fail invalid() }
+    let snapshot = std.sys.Fs.open(temp, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move snapshot)
+    std.sys.Fs.sync(snapshot, .Stable)?
+    std.sys.Fs.rename(temp, std.path.join(w.directory, "audio.wav"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.directory))?
+    w.frames
+}
+
+pub fn Writer.close(move w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(move w.fd)?
+}
+
+priv fn parse_format(b: [u8]) -> Format fails { std.sys.IoError } {
+    let code = std.bytes.load_u16_le(b, 0)
+    let channels = std.bytes.load_u16_le(b, 2).to_u64()
+    let rate = std.bytes.load_u32_le(b, 4)
+    let align = std.bytes.load_u16_le(b, 12).to_u64()
+    let bits = std.bytes.load_u16_le(b, 14)
+    let encoding = match (code, bits) {
+        (1, 16) => Sample.Pcm16,
+        (1, 24) => Sample.Pcm24,
+        (1, 32) => Sample.Pcm32,
+        (3, 32) => Sample.Float32,
+        _ => fail invalid(),
+    }
+    let width = bits.to_u64() / 8
+    if channels < 1 || channels > 2 || rate == 0 || align != width * channels
+        || std.bytes.load_u32_le(b, 8).to_u64() != rate.to_u64() * align { fail invalid() }
+    Format { rate: rate, channels: channels, width: width, align: align, encoding: encoding }
+}
+
+/// Open a bounded RIFF/WAVE stream, allowing metadata chunks before the data.
+/// Accept mono or stereo PCM16, PCM24, PCM32, or IEEE 32-bit float.
+pub fn Reader.open(path: str) -> Reader needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail invalid() }
+    let start = std.sys.Fs.read_exact_at(fd, 0, 12)?
+    if std.bytes.load_u32_le(start, 0) != 0x46464952u32 || std.bytes.load_u32_le(start, 8) != 0x45564157u32 {
+        fail invalid()
+    }
+    let end = 8 + std.bytes.load_u32_le(start, 4).to_u64()
+    if end < 12 || end > std.sys.Fs.size(fd)? { fail invalid() }
+    let at = 12u64
+    let format: Option<Format> = .None
+    while at + 8 <= end {
+        let chunk = std.sys.Fs.read_exact_at(fd, at, 8)?
+        let id = std.bytes.load_u32_le(chunk, 0)
+        let size = std.bytes.load_u32_le(chunk, 4).to_u64()
+        let body = at + 8
+        let next = body + size + size % 2
+        if next > end { fail invalid() }
+        if id == 0x20746d66u32 {
+            if size < 16 || format is .Some(_) { fail invalid() }
+            let meta = std.sys.Fs.read_exact_at(fd, body, 16)?
+            format = .Some(parse_format(meta)?)
+        } else if id == 0x61746164u32 {
+            let .Some(info) = format else { fail invalid() }
+            if size % info.align != 0 { fail invalid() }
+            return Reader {
+                fd: move fd, info: info, data: body, frames: size / info.align,
+                cursor: 0, bytes: std.bytes.Bytes.with_capacity(BLOCK * info.align),
+            }
+        }
+        at = next
+    }
+    fail invalid()
+}
+
+pub fn Reader.rate(r: Reader) -> u32 { r.info.rate }
+
+pub fn Reader.length_frames(r: Reader) -> u64 { r.frames }
+
+pub fn Reader.seek(mut r: Reader, frame: u64) -> bool {
+    if frame > r.frames { return false }
+    r.cursor = frame
+    true
+}
+
+priv fn decode_sample(bytes: [u8], at: u64, kind: Sample) -> f64 {
+    match kind {
+        .Pcm16 => std.bytes.load_u16_le(bytes, at).to_i16().to_f64() / 32768.0,
+        .Pcm24 => {
+            let word = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16)
+            (word << 8).to_i32().to_f64() / 2147483648.0
+        }
+        .Pcm32 => std.bytes.load_u32_le(bytes, at).to_i32().to_f64() / 2147483648.0,
+        .Float32 => {
+            let sample = std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+            if std.f32.is_finite(sample) { sample.to_f64() } else { 0.0 }
+        }
+    }
+}
+
+/// Read into the caller's slice. Mono input is copied to both channels.
+pub fn Reader.read(mut r: Reader, mut output: [bruit.Frame]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = std.num.min(BLOCK, std.num.min(r.frames - r.cursor, output.len()))
+    let count = n * r.info.align
+    r.bytes.clear()
+    let got = 0u64
+    while got < count {
+        let read = std.sys.Fs.read_at(r.fd, r.data + r.cursor * r.info.align + got, count - got, mut r.bytes)?
+        if read == 0 || read > count - got { fail invalid() }
+        got += read
+    }
+    for i in 0..n {
+        let base = i * r.info.align
+        let left = decode_sample(r.bytes.view_of(), base, r.info.encoding)
+        let right = if r.info.channels == 2 { decode_sample(r.bytes.view_of(), base + r.info.width, r.info.encoding) } else { left }
+        output[i] = bruit.Frame { left: left, right: right }
+    }
+    r.cursor += n
+    n
+}
+
+pub fn Reader.close(move r: Reader) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(move r.fd)?
+}

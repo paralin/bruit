@@ -1,0 +1,71 @@
+namespace bruit.wav
+
+priv layer CheckpointCut(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let writer = Writer.open("/take", 48000)?
+        defer { writer.close() ?? () }
+        let frame = [bruit.Frame { left: 0.25, right: -0.5 }]
+        assert writer.append(frame)? == 1
+        assert writer.checkpoint()? == 1
+        assert writer.append(frame)? == 1
+    }
+    fn run() fails { std.sys.IoError } {
+        let writer = Writer {
+            fd: std.sys.Fs.open("/take/recording.partial", .ReadWriteNoFollow)?,
+            directory: "/take", staged: "/take/recording.partial", rate: 48000, frames: 2,
+            checkpoint_id: 1, bytes: std.bytes.Bytes.new(),
+        }
+        defer { writer.close() ?? () }
+        assert writer.checkpoint()? == 2
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let reader = Reader.open("/take/audio.wav")?
+        defer { reader.close() ?? () }
+        let length = reader.length_frames()
+        if length != 1 && length != 2 { return false }
+        let out = [bruit.Frame.zero(), bruit.Frame.zero()]
+        let got = reader.read(mut out)?
+        if got != length { return false }
+        for i in 0..got {
+            if out[i].left != 0.25 || out[i].right != -0.5 { return false }
+        }
+        true
+    }
+}
+
+test "WAV checkpoint crash cuts leave an intact old or new prefix" {
+    let cuts = provide { std.sim.SimDisk, std.sys.SimFs, CheckpointCut } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert cuts.baseline() && cuts.passed()
+    assert cuts.edges() > 0 && cuts.checks() > 16
+}
+
+test "WAV reads bounded blocks, seeks without changing the file and rejects a short data chunk" {
+    provide { std.sys.MemFs } {
+        let writer = Writer.open("/take", 48000)?
+        defer { writer.close() ?? () }
+        let block = Vec.filled(8192, bruit.Frame.zero())
+        block[3] = bruit.Frame { left: -1.0, right: 0.25 }
+        assert writer.append(block)? == 4096
+        assert writer.checkpoint()? == 4096
+        let reader = Reader.open("/take/audio.wav")?
+        defer { reader.close() ?? () }
+        let out = Vec.filled(4, bruit.Frame.zero())
+        assert reader.rate() == 48000
+        assert reader.seek(3)
+        assert !reader.seek(4097)
+        assert reader.read(mut out)? == 4
+        assert out[0].left == -1.0 && out[0].right == 0.25
+        assert reader.seek(4095)
+        assert reader.read(mut out)? == 1
+        assert reader.read(mut out)? == 0
+        let bytes = pcm_header(48000, 4)
+        std.sys.Fs.write("/short.wav", std.bytes.Bytes.into_vec(move bytes))?
+        assert try {
+            let bad = Reader.open("/short.wav")?
+            bad.close()?
+            false
+        } catch { std.sys.IoError { .. } => true }
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "wave_example"
+    caps: [.Fs, .Env]
+    deps: [Dep { name: "bruit", source: .Path { path: "../.." } },
+        Dep { name: "bruit.wav", source: .Path { path: "../../wav" }, caps: [.Fs] }]
+}

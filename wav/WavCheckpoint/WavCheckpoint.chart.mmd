@@ -1,0 +1,18 @@
+---
+title: "Recover a WAV checkpoint"
+---
+stateDiagram-v2
+  s0: Accept audio into scratch
+  s1: Reader opens a valid checkpoint
+  s2: Checkpoint audio and header are synced
+  s3: Reader can open the new WAV
+  s4: Destination entry is synced
+  [*] --> s0
+  s0 --> s1: Lose power or stop the writer
+  s0 --> s2: Sync the complete checkpoint
+  s2 --> s1: Lose power or stop the writer
+  s2 --> s3: Replace the destination in one step
+  s3 --> s1: Lose power or stop the writer
+  s3 --> s4: Sync the containing directory
+  s4 --> s0: Report checkpoint success
+  s4 --> s1: Lose power or stop the writer

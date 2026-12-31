@@ -1,0 +1,5 @@
+Package {
+    name: "bruit.wav"
+    caps: [.Fs]
+    deps: [Dep { name: "bruit", source: .Path { path: ".." } }]
+}
