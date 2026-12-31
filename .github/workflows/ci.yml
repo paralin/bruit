@@ -1,0 +1,57 @@
+name: Bruit checks
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Install Blood 0.0.26
+        shell: bash
+        run: |
+          directory="$RUNNER_TEMP/blood"
+          mkdir -p "$directory"
+          archive="$directory/blood.tar.gz"
+          curl --fail --location --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz \
+            --output "$archive"
+          echo "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  $archive" | shasum -a 256 -c
+          tar -xzf "$archive" -C "$directory"
+          echo "$directory" >> "$GITHUB_PATH"
+      - name: Core checks
+        shell: bash
+        run: |
+          blood --version
+          blood fmt --check
+          blood check
+          blood lint
+          blood test --release --timeout 30
+          blood run --release render.main
+      - name: WAV checkpoint model
+        if: hashFiles('wav/WavCheckpoint/WavCheckpoint.cfg') != ''
+        run: npx --yes --package=@aptre/common@0.38.0 aptre-tla wav/WavCheckpoint
+      - name: Device checks
+        if: hashFiles('device/package.blood') != ''
+        shell: bash
+        run: |
+          brew list portaudio >/dev/null 2>&1 || brew install portaudio
+          cd device
+          blood fmt --check
+          blood check
+          blood lint
+          blood test --release --timeout 30
+          blood build --release verify_device.main -o "$RUNNER_TEMP/verify-device"
+          npx --yes --package=@aptre/common@0.38.0 aptre-tla DeviceSession
