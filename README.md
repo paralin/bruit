@@ -1,47 +1,84 @@
 <div align="center">
   <h1>bruit</h1>
 
-  <h3>Stereo audio DSP in pure Blood</h3>
+  <h3>Real-time audio DSP in pure Blood</h3>
 
-  <p>Filter, limit, analyze, and resample audio with caller-owned buffers.</p>
+  <p>
+    Filter, limit, analyze, and resample stereo audio with zero render-path allocations.
+  </p>
 </div>
 
 --------
 
-**bruit** is an MIT-licensed DSP library for [Blood]. Use it to process stereo
-audio in blocks, analyze real-valued signals, or convert a stream to another
-sample rate. Blood's `audio` package provides synthesizers, sampling, scoring,
-and loudness measurement.
+> **bruit extends [Blood]'s built-in `audio` package** with double-precision filters, look-ahead
+> limiting, reusable spectral transforms, streaming rate conversion, and planned sound card I/O.
+> See [FEATURES.md](FEATURES.md) for the roadmap and design rules.
 
-- **Filters.** Seven double-precision biquad responses and Butterworth
-  low-pass, high-pass, and band-pass designs, with forward/backward filtering
-  for offline use.
-- **Look-ahead limiter.** Hold a sample-peak ceiling with stereo-linked gain and
-  a configurable release time.
-- **Real FFT.** Reuse one double-precision plan for forward and inverse transforms.
-- **Stereo resampler.** Convert between integer sample rates at two quality
-  settings, with separate counts for frames consumed and written.
-- **Prepared processing.** Allocate state and scratch space up front. The
-  render path uses caller-owned buffers and performs no heap allocation, locking,
-  or I/O. The package declares `caps: []` and uses pure Blood.
+**bruit** is an MIT-licensed audio DSP library written in Blood. A *bruit* is the sound a doctor
+hears when blood rushes through a vessel, and it is also the French word for "noise".
+
+Every processor allocates its delay lines, lookup tables, and scratch buffers once during
+preparation. After preparation, you pass caller-owned slices to process each block, and bruit runs
+with zero heap allocations, locks, or I/O. The `bruit` package declares `caps: []`, so the Blood
+compiler rejects any core DSP code that tries to access a file, socket, clock, or audio device.
+
+Use bruit when you need repeatable, block-size-independent stereo DSP alongside Blood's own `audio`
+package, which covers synthesizers, sampling, scores, and loudness measurement.
+
+Features:
+
+- **Zero-allocation render path.** Prepare a processor once and pass caller-owned slices.
+  `process`, `drain`, `forward`, `inverse`, and `reset` allocate zero heap memory, verified with
+  `@budget(max_heap_allocs: 0)`.
+- **Capability checked.** The Blood compiler enforces the `bruit` package's empty `caps: []` list.
+- **Block-size independent.** Every stateful processor produces bit-identical samples across
+  1-frame, 128-frame, 256-frame, and uneven block splits.
+- **Double-precision biquad filters.** Low-pass, high-pass, band-pass, notch, peak, low shelf, and
+  high shelf filters from the W3C Audio EQ Cookbook, with stability validation and denormal
+  suppression.
+- **Arbitrary-order Butterworth filters.** Bilinear-prewarped low-pass, high-pass, and band-pass
+  cascades of any positive order, plus offline forward-backward `zero_phase` filtering.
+- **Sample-peak look-ahead limiter.** Stereo-linked peak limiting over a sliding look-ahead window
+  with a configurable ceiling, exponential release, and exact `drain` flushing.
+- **Reusable double-precision real FFT.** Radix-2 Cooley-Tukey forward and inverse real transforms
+  with precomputed bit-reversal order, twiddle factors, and internal scratch.
+- **Streaming stereo resampler.** Blackman-windowed sinc conversion between any two positive
+  integer sample rates, with `Standard` (64-tap) and `High` (192-tap) quality modes and exact
+  rational phase tables for common ratios.
+- **Explicit latency and tail.** Processors report delay in frames (`latency_frames` or
+  `latency_input_frames`) and `Tail` (`.Finite(n)` or `.Infinite`) so you can align parallel paths
+  and flush streams cleanly.
+- **Pure Blood DSP package.** The `bruit` package has no C code and no external dependencies beyond
+  Blood's standard library.
 
 ## Getting started
 
-From the repository root, use Blood 0.0.26 (verified at compiler commit
-`e111df73`) to run the standalone render example:
+You need the `blood` compiler. Run the test suite and the standalone render example from the
+repository root:
 
 ```sh
+blood test --release
 blood run --release render.main
 ```
 
-The example generates its own input and exits with status 0 on success. It
-exercises each processor and runs 60-second fixtures at two sizes. See
-[examples/render](examples/render/main.blood) for the calls and allocation budgets.
+`render.main` is a capability-free (`caps: []`) program in
+[examples/render](examples/render/main.blood) that generates 60 seconds (2,880,000 frames at
+48 kHz) of stereo audio and runs it at both 128- and 256-frame block sizes through a biquad
+low-pass filter, a 4th-order Butterworth band-pass filter, a look-ahead limiter, and a 48 kHz to
+44.1 kHz high-quality resampler, along with 512- and 1024-sample FFT round trips. It exits with
+status 0 when every check passes.
 
-## Embedding
+To inspect setup allocations versus render-path allocations, run the allocator profiler:
 
-For a local checkout, add Bruit as a path dependency in your Blood workspace.
-The [example manifest](examples/render/package.blood) declares it like this:
+```sh
+blood profile --release render.main --alloc
+```
+
+### Embedding
+
+The DSP core lives in the `bruit` package at the repository root. The workspace includes one
+offline example package, [`examples/render`](examples/render/main.blood), which declares `caps: []`
+and depends on `bruit`:
 
 ```blood
 Package {
@@ -51,50 +88,328 @@ Package {
 }
 ```
 
-Prepare a filter once and reuse it across blocks. This program filters one
-stereo impulse at 48 kHz with a 4 kHz cutoff:
+Prepare each processor up front, preallocate your working slices, and run the render loop inside a
+zero-allocation budget:
 
 ```blood
 namespace render
 
+@budget(max_heap_allocs: 0)
+priv fn render_block(
+    mut eq: bruit.Filter,
+    mut limiter: bruit.Limiter,
+    input: [bruit.Frame],
+    mut bus: [bruit.Frame],
+    mut output: [bruit.Frame],
+) -> u64 {
+    let n = eq.process(input, mut bus)
+    limiter.process(bus[0..n], mut output)
+}
+
 pub fn main() -> u8 {
-    let .Some(filter) = bruit.Filter.low_pass(48000, 4000.0, 0.7071067811865475) else {
-        return 1
+    let .Some(eq) = bruit.Filter.butterworth(48000, 4, .HighPass(30.0)) else { return 1 }
+    let .Some(limiter) = bruit.Limiter.prepare(48000, 96, 0.9, 0.05) else { return 1 }
+
+    let input = Vec.filled(256, bruit.Frame.zero())
+    let bus = Vec.filled(256, bruit.Frame.zero())
+    let output = Vec.filled(256, bruit.Frame.zero())
+    for i in 0..input.len() {
+        let s = 1.2 * std.f64.sin(std.f64.TAU * 440.0 * i.to_f64() / 48000.0)
+        input[i] = bruit.Frame { left: s, right: s }
     }
-    let input = [
-        bruit.Frame { left: 1.0, right: 0.0 },
-        bruit.Frame.zero(),
-    ]
-    let output = [bruit.Frame.zero(), bruit.Frame.zero()]
-    if filter.process(input, mut output) == input.len() { 0 } else { 1 }
+
+    let written = render_block(mut eq, mut limiter, input, mut bus, mut output)
+    if written != input.len() { return 1 }
+
+    // Flush the 96 delayed frames held in the limiter's look-ahead buffer.
+    let drained = limiter.drain(mut output)
+    if drained != limiter.latency_frames() { return 1 }
+    0
 }
 ```
 
-| API | What the caller provides |
-| --- | --- |
-| [`Filter`](filter.blood) and [`Limiter`](limiter.blood) | Input and output frame slices. They process the shared prefix and report latency and tail in frames. |
-| [`RealFft`](fft.blood) | Sample and spectrum buffers sized for the prepared transform. |
-| [`Resampler`](resampler.blood) | Input and output frame slices. Advance them by the returned counts and drain at the end of the stream. |
+All stereo audio uses double-precision `bruit.Frame { left: f64, right: f64 }` values. See
+[examples/render/main.blood](examples/render/main.blood) for the full multi-processor render
+fixtures, and run it with `blood run --release render.main`.
 
-Reset a stateful processor before starting an independent stream.
+### Filters
+
+`bruit.Filter` runs stereo biquad sections in double precision, built either directly with
+`Filter.biquad` (and the `Filter.low_pass` shortcut) or as an arbitrary-order cascade with
+`Filter.butterworth`:
+
+```blood
+let .Some(eq) = bruit.Filter.biquad(48000, 1000.0, 1.0, .Peak(3.0)) else { return }
+let .Some(band) = bruit.Filter.butterworth(48000, 4, .BandPass(300.0, 8000.0)) else { return }
+
+// Real-time block processing
+let written = eq.process(input, mut output)
+
+// Offline zero-phase pass (forward then backward, in place)
+band.zero_phase(mut offline_buffer)
+```
+
+- `Biquad` supports `.LowPass`, `.HighPass`, `.BandPass`, `.Notch`, `.Peak(db)`, `.LowShelf(db)`,
+  and `.HighShelf(db)`. `Filter.low_pass(rate, cutoff, q)` is shorthand for
+  `Filter.biquad(rate, cutoff, q, .LowPass)`.
+- `Butterworth` supports `.LowPass(hz)`, `.HighPass(hz)`, and `.BandPass(lo, hi)` of any positive
+  `order`. A band-pass doubles the prototype order and normalizes each section at band center.
+- Cutoffs must satisfy `0 < hz < rate / 2` (with `lo < hi` for band-pass), `q` must be finite and
+  positive, and `order` must be at least `1`. Peak and shelf gains are in dB. Shelves use a
+  monotonic slope (`S = 1`) and ignore `q` after checking that it is positive and finite. Invalid
+  or unstable designs return `.None`.
+- `process(input, mut output)` filters `min(input.len(), output.len())` frames and returns that
+  count. Retain any unconsumed tail of `input` for the next call.
+- `latency_frames()` returns `0`, and `tail()` returns `.Infinite`. Call `reset()` to zero the
+  filter's delay state before starting a new stream.
+- `zero_phase(mut samples)` runs forward and then backward in place over an offline buffer,
+  resetting the filter before each pass and after finishing. It squares the magnitude response and
+  cancels phase shift; samples near the buffer edges contain the startup transient.
+- Each section runs in transposed direct form II and flushes subnormal state values below
+  `std.f64.MIN_POSITIVE` to `0.0`.
+
+### Look-ahead limiter
+
+`bruit.Limiter` holds a stereo-linked sample-peak ceiling over a sliding look-ahead window,
+delaying the signal by `look_ahead_frames` so the limiter reduces gain before an upcoming peak
+reaches the output:
+
+```blood
+let .Some(limiter) = bruit.Limiter.prepare(48000, 96, 0.891, 0.05) else { return }
+
+// Process blocks in a loop
+let written = limiter.process(input, mut output)
+
+// Flush the look-ahead delay at end of stream
+while true {
+    let flushed = limiter.drain(mut output)
+    if flushed == 0 { break }
+    // Consume output[0..flushed]
+}
+
+// Clear delay history and gain state before starting another stream
+limiter.reset()
+```
+
+- `Limiter.prepare(rate, look_ahead_frames, ceiling, release_seconds)` returns `.None` unless
+  `rate > 0`, `ceiling` is finite and positive, and `release_seconds` is finite and non-negative.
+- The limiter tracks `max(|left|, |right|)` across `look_ahead_frames + 1` frames for both channels
+  together and recovers gain exponentially with time constant `release_seconds` (`0.0` recovers
+  immediately).
+- `latency_frames()` returns `look_ahead_frames`, and `tail()` returns `.Finite(look_ahead_frames)`.
+- `process(input, mut output)` consumes `min(input.len(), output.len())` frames and returns that
+  count. Supply finite sample values.
+- `drain(mut output)` feeds silence through the delay line to flush the remaining frames. Call it
+  until it returns `0` with a non-empty `output` slice. If you pass an empty `output` slice,
+  `drain` makes no progress and returns `0`.
+- After you start draining, `process` returns `0` until you call `reset()`.
+
+### Real FFT
+
+`bruit.RealFft` prepares a reusable double-precision radix-2 transform for real-valued signals,
+storing its bit-reversal order, twiddle factors, and complex scratch inside the plan:
+
+```blood
+let .Some(fft) = bruit.RealFft.prepare(1024) else { return }
+
+let input = Vec.filled(1024, 0.0f64)
+let spectrum = Vec.filled(fft.bins(), bruit.Bin { re: 0.0, im: 0.0 })
+let output = Vec.filled(1024, 0.0f64)
+
+if fft.forward(input, mut spectrum) {
+    // Inspect or modify spectrum[0..fft.bins()] (0 = DC, fft.bins() - 1 = Nyquist).
+    let _ = fft.inverse(spectrum, mut output)
+}
+```
+
+- `RealFft.prepare(size)` requires `size` to be a non-zero power of two (including `1`), and
+  returns `.None` otherwise.
+- `bins()` returns `size / 2 + 1`, covering the non-negative frequencies from DC through Nyquist as
+  `bruit.Bin { re: f64, im: f64 }`.
+- `forward(input, mut output)` computes the unnormalized DFT. `inverse(input, mut output)`
+  reconstructs negative bins by complex conjugation, ignores imaginary components at DC and
+  Nyquist, and scales by `1 / N` so a forward-inverse pair recovers the input.
+- Both methods check slice lengths before writing and return `false` without modifying `output` if
+  the lengths do not match `size` and `fft.bins()`.
+- Each transform overwrites its internal scratch from `input`, so you can reuse one `RealFft`
+  across unrelated blocks without a separate reset.
+
+### Streaming resampler
+
+`bruit.Resampler` converts stereo streams between any two positive integer sample rates in Hz using
+Blackman-windowed sinc interpolation:
+
+```blood
+let .Some(resampler) = bruit.Resampler.prepare(48000, 44100, .High) else { return }
+let output = Vec.filled(256, bruit.Frame.zero())
+
+// Feed input until every frame is consumed, carrying over any unconsumed tail
+let pos = 0u64
+while pos < input.len() {
+    let counts = resampler.process(input[pos..], mut output)
+    pos += counts.consumed
+    if counts.written > 0 {
+        // Consume output[0..counts.written]
+    }
+}
+
+// Drain zero-extended tail frames at end of stream
+while true {
+    let flushed = resampler.drain(mut output)
+    if flushed == 0 { break }
+    // Consume output[0..flushed]
+}
+
+resampler.reset()
+```
+
+- `Resampler.prepare(source, target, quality)` returns `.None` if either rate is `0`.
+- `ResampleQuality.Standard` uses 64 taps (`latency_input_frames() == 32`). `ResampleQuality.High`
+  uses 192 taps (`latency_input_frames() == 96`). When source and target rates match, `Resampler`
+  copies frames straight through with `0` latency and bit-identical samples.
+- Common rational rate pairs use exact polyphase tables (`target / gcd(source, target)` phases).
+  Longer phase periods use a bounded 1024-phase table.
+- The resampler needs `latency_input_frames() + 1` input frames before it emits the first centered
+  output frame, so initial `process` calls can consume input while writing `0` output frames.
+- `process(input, mut output)` returns `Counts { consumed, written }`. Pass a non-empty `output`
+  slice and supply any unconsumed tail of `input` on the next call. If you pass an empty `output`
+  slice, `process` consumes no input and returns `Counts { consumed: 0, written: 0 }`.
+- `drain(mut output)` zero-extends the stream so `process` and `drain` together emit
+  `ceil(input_frames * target / source)` total frames. Call `drain` until it returns `0` with a
+  non-empty `output` slice.
+- After you start draining, `process` returns `Counts { consumed: 0, written: 0 }` until you call
+  `reset()`.
+
+## Processor contract
+
+Every processor validates its configuration up front and runs synchronously on caller-owned slices:
+
+| Processor | Prepare | Render | Drain | Latency | Tail | Reset |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Filter` | `Filter.low_pass`, `Filter.biquad`, `Filter.butterworth` | `process(in, mut out) -> u64`, `zero_phase(mut buf)` | none | `latency_frames() -> 0` | `tail() -> .Infinite` | `reset()` |
+| `Limiter` | `Limiter.prepare(rate, look_ahead, ceiling, release)` | `process(in, mut out) -> u64` | `drain(mut out) -> u64` | `latency_frames() -> look_ahead` | `tail() -> .Finite(look_ahead)` | `reset()` |
+| `RealFft` | `RealFft.prepare(size)` | `forward(in, mut out) -> bool`, `inverse(in, mut out) -> bool` | none | none | none | none needed |
+| `Resampler` | `Resampler.prepare(source, target, quality)` | `process(in, mut out) -> Counts` | `drain(mut out) -> u64` | `latency_input_frames() -> 0, 32, or 96` | drains to `ceil(in * target / source)` frames | `reset()` |
+
+`Filter` and `Limiter` expose `tail() -> Tail`. `Resampler` has no `tail()` method and instead
+drains to `ceil(input_frames * target / source)` total output frames. Check the `Option` returned
+by preparation before rendering, and call `reset()` on stateful processors before reusing them for
+an independent stream.
+
+## Status
+
+bruit is in active development, and its public API may still change. Double-precision stereo biquad
+filters, arbitrary-order Butterworth cascades, offline `zero_phase` filtering, sample-peak
+look-ahead limiting, reusable double-precision real FFTs, streaming stereo resampling, and the
+capability-free `render` example work today.
+
+Planned work in [FEATURES.md](FEATURES.md) includes prepared composition (`Chain`, latency-aligned
+`Mix`, gain and polarity, smoothed controls, and sample-exact events), overlap-add spectral
+processing, true-peak limiting, crash-safe WAV streaming, the separate `bruit.device` package for
+sound card playback and recording, studio effects, and stereo time-stretch and pitch-shift.
+
+## Architecture
+
+The DSP core is a single Blood package at the repository root, with a standalone example in the
+workspace:
+
+| Path | Contents |
+| --- | --- |
+| `package.blood` | `bruit` package manifest (`caps: []`, pure Blood, no C) |
+| `filter.blood` | `Frame`, `Tail`, `Biquad`, and `Filter` (`low_pass`, `biquad`, `process`, `zero_phase`, `reset`) |
+| `butterworth.blood` | `Butterworth` and `Filter.butterworth` arbitrary-order cascades |
+| `limiter.blood` | `Limiter`: stereo-linked sample-peak look-ahead limiting and `drain` |
+| `fft.blood` | `Bin` and `RealFft`: reusable radix-2 double-precision real transforms |
+| `resampler.blood` | `ResampleQuality`, `Counts`, and `Resampler`: streaming stereo windowed-sinc conversion |
+| `*_tests.blood` | accuracy, block-partition, and `@budget(max_heap_allocs: 0)` tests beside each file |
+| `examples/render/` | capability-free (`caps: []`) consumer running 60-second fixtures across all four processors |
+| `FEATURES.md` | roadmap, comparison with Blood's `audio` package, and DSP rules |
+
+Planned sound card playback and recording will live in a separate `bruit.device` package with a
+small C layer per operating system. A program that only processes or renders audio depends only on
+`bruit` and never has to allow C code or device capabilities.
+
+## Performance and accuracy
+
+Measured on Apple arm64 in release mode over 60 seconds of 48 kHz stereo audio (2,880,000 input
+frames per block processor, and `2,880,000 / N` transform pairs for FFT, medians of five runs):
+
+| Workload | Block or transform size | Elapsed | Normalized time |
+| --- | --- | --- | --- |
+| Biquad + 4th-order Butterworth band-pass + limiter | 128 frames | 59.43 ms | 20.64 ns per input frame |
+| Biquad + 4th-order Butterworth band-pass + limiter | 256 frames | 58.38 ms | 20.27 ns per input frame |
+| Real FFT forward and inverse pair | 512 samples | 31.26 ms | 5.56 us per pair |
+| Real FFT forward and inverse pair | 1024 samples | 33.63 ms | 11.96 us per pair |
+| High-quality 48 kHz to 44.1 kHz stereo resampler | 128 frames | 429.01 ms | 148.96 ns per input frame |
+| High-quality 48 kHz to 44.1 kHz stereo resampler | 256 frames | 429.94 ms | 149.29 ns per input frame |
+
+`blood profile --release render.main --alloc` reports 40 allocations (589.3 KiB), all in
+preparation and fixture buffers, with zero heap allocations and zero buffer copies in the render
+loops.
+
+Accuracy verified in the test suite:
+
+- **Filters.** Biquad impulse responses match their analytic complex responses within `1e-6` at DC,
+  cutoff, and Nyquist. Odd and even Butterworth designs hit their `-3 dB` (`0.5` squared magnitude)
+  band edges within `1e-6`, and `zero_phase` matches squared magnitude within `1e-6` at interior
+  samples.
+- **Limiter.** Sample output stays at or below `ceiling + 1e-9` and matches the reference
+  sliding-window gain curve within `1e-6` across block boundaries.
+- **Real FFT.** Matches a direct double-precision DFT within `1.75e-14` on short test spectra, with
+  a maximum forward-inverse round-trip error of `2.22e-16` across tested sizes.
+- **Resampler.** At 48 kHz to 44.1 kHz in `.High` mode, steady-state gain error at 1 kHz is
+  `-3.5e-9 dB` and rejection on a 23 kHz alias tone is `-91.80 dB`.
+
+## Real-time model
+
+- **Prepare off the audio thread.** Constructors (`Filter.low_pass`, `Filter.biquad`,
+  `Filter.butterworth`, `Limiter.prepare`, `RealFft.prepare`, and `Resampler.prepare`) allocate
+  buffers and build lookup tables. Run them during setup, never inside an audio callback.
+- **Zero render-path allocations, locks, or I/O.** `process`, `drain`, `forward`, `inverse`, and
+  `reset` touch only the prepared struct and caller-owned slices, checked with
+  `@budget(max_heap_allocs: 0)` and enforced package-wide by `caps: []`.
+- **Bounded per-frame work.** `Filter` visits its prepared section count per frame, `Resampler`
+  reads a fixed 64- or 192-tap window per output frame, and `RealFft` runs `O(N log N)`
+  butterflies. In `Limiter`, each peak enters and leaves the sliding window once, though one step
+  can evict up to `look_ahead_frames` earlier peaks from the deque.
+- **Denormal and numerical guards.** `Filter` flushes subnormal delay states below
+  `std.f64.MIN_POSITIVE` to `0.0` and rejects unstable poles during preparation. `Limiter` expects
+  finite sample inputs.
+- **Pure Blood isolation.** `bruit` contains no C code and no external dependencies. Planned sound
+  card I/O lives in `bruit.device`, so offline tools never inherit C or device capabilities.
+- **Clean-room MIT.** Each algorithm comes from published papers and standards cited beside the
+  code, without reading, copying, or translating GPL or LGPL audio code.
 
 ## Development
 
+Run these commands from the repository root:
+
 ```sh
-blood test --release
 blood check
 blood lint
+blood test --release
+blood run --release render.main
 blood profile --release render.main --alloc
 ```
 
-[FEATURES.md](FEATURES.md) tracks the planned work, including routing, studio
-effects, time and pitch processing, and the separate `bruit.device` package.
+Test files sit beside the code they cover as `<feature>_tests.blood`.
 
-The name *bruit* is French for “noise.” In medicine, a bruit is the sound of
-blood rushing through a vessel.
+## References
+
+bruit implements its DSP algorithms from published papers and standards:
+
+- Robert Bristow-Johnson, [W3C Audio EQ Cookbook] (biquad filter coefficients and bilinear
+  prewarping).
+- S. Butterworth, "On the Theory of Filter Amplifiers", *Experimental Wireless and the Wireless
+  Engineer*, 1930 (Butterworth filter poles).
+- J. W. Cooley and J. W. Tukey, "An Algorithm for the Machine Calculation of Complex Fourier
+  Series", *Mathematics of Computation*, 1965 (radix-2 FFT).
+- J. O. Smith, "Windowed Sinc Interpolation", *Physical Audio Signal Processing* (windowed-sinc
+  resampling).
 
 ## License
 
 [MIT](LICENSE)
 
 [Blood]: https://github.com/anomalyco/blood
+[W3C Audio EQ Cookbook]: https://www.w3.org/TR/audio-eq-cookbook/
