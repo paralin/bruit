@@ -1,0 +1,55 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn convolve(mut c: Convolver, input: [Frame], mut output: [Frame]) -> u64 {
+    c.process(input, mut output)
+}
+
+test "stereo partitioned convolution matches direct convolution, aligned dry mix and final drain" {
+    let ir = Vec.filled(137, Frame.zero())
+    ir[0] = Frame { left: 0.75, right: -0.5 }
+    ir[29] = Frame { left: -0.15, right: 0.25 }
+    ir[136] = Frame { left: 0.3, right: 0.4 }
+    let input = Vec.filled(256, Frame.zero())
+    input[0] = Frame { left: 1.0, right: 1.0 }
+    let output = Vec.filled(256, Frame.zero())
+    for mix in [0.0f64, 0.5, 1.0] {
+        let .Some(c) = Convolver.prepare(48000, 48000, ir, 64, mix) else {
+            assert false
+            return
+        }
+        assert convolve(mut c, input, mut output) == 256
+        for i in 0..256 {
+            let dry = if i == 64 { 1.0 } else { 0.0 }
+            let wet = if i >= 64 && i < 201 { ir[i - 64] } else { Frame.zero() }
+            assert (output[i].left - (dry * (1.0 - mix) + wet.left * mix)).abs() < 1.0e-10
+            assert (output[i].right - (dry * (1.0 - mix) + wet.right * mix)).abs() < 1.0e-10
+        }
+        assert c.drain(mut output) == 200
+        assert c.drain(mut output) == 0
+        c.reset()
+        let little = Vec.filled(128, Frame.zero())
+        assert convolve(mut c, input, mut little) == 128
+        assert (little[64].left - (1.0 - 0.25 * mix)).abs() < 1.0e-10
+    }
+}
+
+test "convolution prepares an impulse response at the stream rate" {
+    let ir = Vec.filled(137, Frame.zero())
+    ir[18] = Frame { left: 1.0, right: 0.0 }
+    let .Some(c) = Convolver.prepare(48000, 24000, ir, 32, 1.0) else {
+        assert false
+        return
+    }
+    let input = Vec.filled(256, Frame.zero())
+    let output = Vec.filled(256, Frame.zero())
+    input[0].left = 1.0
+    assert convolve(mut c, input, mut output) == 256
+    let peak = 0u64
+    for i in 0..256 {
+        if output[i].left.abs() > output[peak].left.abs() { peak = i }
+        assert output[i].right == 0.0
+    }
+    assert peak == 32 + 36
+    assert output[peak].left > 0.9
+}

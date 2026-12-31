@@ -1,0 +1,153 @@
+namespace bruit
+
+pub struct Convolver {
+    fft: RealFft,
+    bins: u64,
+    hop: u64,
+    tail_frames: u64,
+    mix: Slew,
+    impulse: Vec<StereoBin>,
+    history: Vec<StereoBin>,
+    input: Vec<Frame>,
+    wet: Vec<Frame>,
+    overlap: Vec<Frame>,
+    time: Vec<f64>,
+    scratch: Vec<Bin>,
+    write: u64,
+    cursor: u64,
+    run: Run,
+}
+
+priv fn resample_response(impulse: [Frame], source: u32, target: u32) -> Option<Vec<Frame>> {
+    if impulse.len() == 0 || impulse.len() > std.u32.MAX.to_u64() || source == 0 || target == 0 { return .None }
+    if source == target { return .Some(impulse.to_vec()) }
+    let .Some(converter) = Resampler.prepare(source, target, .High) else { return .None }
+    let size = (impulse.len() * target.to_u64() + source.to_u64() - 1) / source.to_u64()
+    if size > std.u32.MAX.to_u64() { return .None }
+    let waveform = Vec.filled(size, Frame.zero())
+    let counts = converter.process(impulse, mut waveform)
+    if counts.consumed != impulse.len() { return .None }
+    let space = waveform.items.slice_mut(counts.written, size)
+    if converter.drain(mut space) != size - counts.written { return .None }
+    .Some(move waveform)
+}
+
+/// Partition each channel's impulse into uniform FFT blocks as in
+/// W. G. Gardner, "Efficient Convolution without Input-Output Delay" (1995).
+/// This uniform implementation buffers one hop, including on its dry path.
+/// Impulses supplied at another sample rate are resampled during preparation.
+pub fn Convolver.prepare(rate: u32, impulse_rate: u32, impulse: [Frame], hop: u32, mix: f64) -> Option<Convolver> {
+    if hop == 0 || hop > 4096 || !valid_mix(mix) { return .None }
+    let .Some(fft) = RealFft.prepare(hop * 2) else { return .None }
+    let .Some(waveform) = resample_response(impulse, impulse_rate, rate) else { return .None }
+    let .Some(slew) = Slew.prepare(mix, 0.005) else { return .None }
+    let h = hop.to_u64()
+    let bins = fft.bins()
+    let partitions = (waveform.len() + h - 1) / h
+    let c = Convolver {
+        fft: move fft, bins: bins, hop: h, tail_frames: h + waveform.len() - 1, mix: slew,
+        impulse: Vec.filled(partitions * bins, StereoBin.zero()),
+        history: Vec.filled(partitions * bins, StereoBin.zero()),
+        input: Vec.filled(h, Frame.zero()), wet: Vec.filled(h, Frame.zero()),
+        overlap: Vec.filled(h, Frame.zero()), time: Vec.filled(2 * h, 0.0f64),
+        scratch: Vec.filled(bins, Bin { re: 0.0, im: 0.0 }), write: 0, cursor: 0, run: .Fresh,
+    }
+    for p in 0..partitions {
+        for i in 0..h {
+            let at = h * p + i
+            c.input[i] = if at < waveform.len() { waveform[at] } else { Frame.zero() }
+        }
+        spectrum_for_block(mut c.fft, c.input, mut c.time, mut c.scratch, mut c.impulse, p * bins)
+    }
+    c.reset()
+    .Some(move c)
+}
+
+priv fn spectrum_for_block(mut fft: RealFft, frames: [Frame], mut time: Vec<f64>,
+    mut scratch: Vec<Bin>, mut dest: Vec<StereoBin>, offset: u64) {
+    let n = frames.len()
+    for i in n..(2 * n) { time[i] = 0.0 }
+    for i in 0..n { time[i] = frames[i].left }
+    let _ = fft.forward(time, mut scratch)
+    for k in 0..scratch.len() { dest[offset + k].left = scratch[k] }
+    for i in 0..n { time[i] = frames[i].right }
+    let _ = fft.forward(time, mut scratch)
+    for k in 0..scratch.len() { dest[offset + k].right = scratch[k] }
+}
+
+priv fn complex_product(a: Bin, b: Bin) -> Bin {
+    Bin { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+priv fn convolve_channel(mut c: Convolver, right: bool) {
+    let partitions = c.impulse.len() / c.bins
+    for k in 0..c.bins { c.scratch[k] = Bin { re: 0.0, im: 0.0 } }
+    let slot = c.write
+    for p in 0..partitions {
+        for k in 0..c.bins {
+            let ir = c.impulse[p * c.bins + k]
+            let x = c.history[slot * c.bins + k]
+            let term = if right { complex_product(ir.right, x.right) } else { complex_product(ir.left, x.left) }
+            c.scratch[k].re += term.re
+            c.scratch[k].im += term.im
+        }
+        slot = if slot == 0 { partitions - 1 } else { slot - 1 }
+    }
+    let _ = c.fft.inverse(c.scratch, mut c.time)
+    for i in 0..c.hop {
+        if right {
+            c.wet[i].right = c.time[i] + c.overlap[i].right
+            c.overlap[i].right = c.time[i + c.hop]
+        } else {
+            c.wet[i].left = c.time[i] + c.overlap[i].left
+            c.overlap[i].left = c.time[i + c.hop]
+        }
+    }
+}
+
+priv fn convolver_step(mut c: Convolver, input: Frame) -> Frame {
+    let i = c.cursor
+    let output = mix_frame(c.input[i], c.wet[i], c.mix.sample())
+    c.input[i] = input
+    c.cursor += 1
+    if c.cursor == c.hop {
+        spectrum_for_block(mut c.fft, c.input, mut c.time, mut c.scratch, mut c.history, c.write * c.bins)
+        convolve_channel(mut c, false)
+        convolve_channel(mut c, true)
+        c.write = (c.write + 1) % (c.impulse.len() / c.bins)
+        c.cursor = 0
+    }
+    output
+}
+
+pub fn Convolver.set_mix(mut c: Convolver, mix: f64) -> bool { valid_mix(mix) && c.mix.retarget(mix) }
+
+pub fn Convolver.latency_frames(c: Convolver) -> u64 { c.hop }
+pub fn Convolver.tail(c: Convolver) -> Tail { .Finite(c.tail_frames) }
+
+pub fn Convolver.process(mut c: Convolver, input: [Frame], mut output: [Frame]) -> u64 {
+    if c.run is .Ending(_) { return 0 }
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = convolver_step(mut c, input[i]) }
+    if n > 0 { c.run = .Active }
+    n
+}
+
+pub fn Convolver.drain(mut c: Convolver, mut output: [Frame]) -> u64 {
+    let n = drain_count(mut c.run, .Finite(c.tail_frames), output.len())
+    for i in 0..n { output[i] = convolver_step(mut c, Frame.zero()) }
+    n
+}
+
+pub fn Convolver.reset(mut c: Convolver) {
+    for i in 0..c.history.len() { c.history[i] = StereoBin.zero() }
+    for i in 0..c.hop {
+        c.input[i] = Frame.zero()
+        c.wet[i] = Frame.zero()
+        c.overlap[i] = Frame.zero()
+    }
+    c.mix.reset()
+    c.cursor = 0
+    c.write = 0
+    c.run = .Fresh
+}
