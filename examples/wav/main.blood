@@ -1,0 +1,23 @@
+namespace wave_example
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let writer = bruit.wav.Writer.open(args[0], 48000)?
+        defer { writer.close() ?? () }
+        let block = Vec.filled(257, bruit.Frame.zero())
+        block[32] = bruit.Frame { left: 0.5, right: -0.25 }
+        for i in 0..1000 {
+            if writer.append(block)? != 257 { return 1 }
+        }
+        if writer.checkpoint()? != 257000 { return 1 }
+        let reader = bruit.wav.Reader.open(std.path.join(args[0], "audio.wav"))?
+        defer { reader.close() ?? () }
+        if !reader.seek(257 + 32) { return 1 }
+        let output = [bruit.Frame.zero()]
+        if reader.read(mut output)? != 1 { return 1 }
+        if output[0].left != 0.5 || output[0].right != -0.25 { return 1 }
+        0
+    }
+}
