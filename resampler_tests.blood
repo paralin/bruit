@@ -1,0 +1,100 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn convert(mut r: Resampler, input: [Frame], mut output: [Frame]) -> Counts {
+    r.process(input, mut output)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn finish_conversion(mut r: Resampler, mut output: [Frame]) -> u64 {
+    r.drain(mut output)
+}
+
+test "stereo resampling matches independent partitions and reaches the exact drain length" {
+    for rates in [(44100u32, 48000u32), (48000u32, 44100u32), (48000u32, 48000u32), (2u32, 7u32), (7u32, 2u32), (44101u32, 48000u32)] {
+        let (source, target) = rates
+        let .Some(r) = Resampler.prepare(source, target, .High) else {
+            assert false
+            return
+        }
+        let n = 777u64
+        let input = Vec.filled(n, Frame.zero())
+        input[64] = Frame { left: 1.0, right: 0.0 }
+        input[233] = Frame { left: -0.25, right: 0.0 }
+        let output = Vec.filled(4096, Frame.zero())
+        let tail = Vec.filled(4096, Frame.zero())
+        let empty = Vec.new<Frame>()
+        let none = convert(mut r, input, mut empty)
+        assert none.consumed == 0 && none.written == 0
+        let all = convert(mut r, input, mut output)
+        assert all.consumed == n
+        let tail_length = finish_conversion(mut r, mut tail)
+        let length = all.written + tail_length
+        assert length == (n * target.to_u64() + source.to_u64() - 1) / source.to_u64()
+        assert finish_conversion(mut r, mut tail) == 0
+        if source == target {
+            assert r.latency_input_frames() == 0
+            for i in 0..n { assert output[i].left.to_bits() == input[i].left.to_bits() }
+        } else {
+            assert r.latency_input_frames() == 96
+        }
+        r.reset()
+        let i = 0u64
+        let j = 0u64
+        while i < n {
+            let one = [input[i]]
+            let result = [Frame.zero()]
+            let counts = convert(mut r, one, mut result)
+            assert counts.consumed + counts.written > 0
+            i += counts.consumed
+            if counts.written != 0 {
+                let want = if j < all.written { output[j] } else { tail[j - all.written] }
+                assert result[0].left.to_bits() == want.left.to_bits()
+                assert result[0].right == 0.0
+                j += 1
+            }
+        }
+        let result = [Frame.zero()]
+        while finish_conversion(mut r, mut result) != 0 {
+            let want = if j < all.written { output[j] } else { tail[j - all.written] }
+            assert result[0].left.to_bits() == want.left.to_bits()
+            assert result[0].right == 0.0
+            j += 1
+        }
+        assert j == length
+    }
+}
+
+test "the high-quality resampler preserves 1 kHz and rejects the 23 kHz alias" {
+    let .Some(r) = Resampler.prepare(48000, 44100, .High) else {
+        assert false
+        return
+    }
+    let input = Vec.filled(4800, Frame.zero())
+    let output = Vec.filled(4800, Frame.zero())
+    for i in 0..input.len() {
+        let t = i.to_f64() / 48000.0
+        input[i] = Frame {
+            left: std.f64.sin(std.f64.TAU * 1000.0 * t),
+            right: std.f64.sin(std.f64.TAU * 23000.0 * t),
+        }
+    }
+    let counts = convert(mut r, input, mut output)
+    assert counts.consumed == input.len()
+    let energy_left = 0.0
+    let energy_right = 0.0
+    for i in 441..3969 {
+        energy_left += output[i].left * output[i].left
+        energy_right += output[i].right * output[i].right
+    }
+    let rms_gain = std.f64.sqrt(2.0 * energy_left / 3528.0)
+    assert (20.0 * std.f64.log10(rms_gain)).abs() <= 0.1
+    assert std.f64.sqrt(2.0 * energy_right / 3528.0) <= 0.001
+    r.reset()
+    let short = Vec.filled(r.latency_input_frames(), Frame.zero())
+    let before_ready = convert(mut r, short, mut output)
+    assert before_ready.consumed == 96 && before_ready.written == 0
+    let next = [Frame.zero()]
+    let ready = convert(mut r, next, mut output)
+    assert ready.consumed == 1 && ready.written == 1
+}

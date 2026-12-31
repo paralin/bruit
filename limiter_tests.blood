@@ -42,6 +42,8 @@ test "the limiter delays frames and follows the peak of its look-ahead window" {
     assert limit_blocks(mut limiter, block, mut right) == 128
     for i in 0..128 {
         assert left[i].left.to_bits() == output[i].left.to_bits()
+        assert left[i].right.to_bits() == output[i].right.to_bits()
+        assert right[i].left.to_bits() == output[i + 128].left.to_bits()
         assert right[i].right.to_bits() == output[i + 128].right.to_bits()
     }
     assert limiter.drain(mut right) == 8

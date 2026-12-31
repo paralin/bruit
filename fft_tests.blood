@@ -1,0 +1,49 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn round_trip(mut fft: RealFft, input: [f64], mut spectrum: [Bin], mut output: [f64]) -> bool {
+    fft.forward(input, mut spectrum) && fft.inverse(spectrum, mut output)
+}
+
+test "the reusable real FFT matches a direct DFT and a round trip" {
+    for n in [1u32, 32u32, 512u32, 1024u32] {
+        let .Some(fft) = RealFft.prepare(n) else {
+            assert false
+            return
+        }
+        let size = n.to_u64()
+        let input = Vec.filled(size, 0.0f64)
+        let output = Vec.filled(size, 0.0f64)
+        let spectrum = Vec.filled(fft.bins(), Bin { re: 0.0, im: 0.0 })
+        for pass in 0..2 {
+            let total = 0.0
+            for i in 0..size {
+                let nyquist = if i % 2 == 0 { 0.25 } else { -0.25 }
+                let angle = std.f64.TAU * (i + pass).to_f64() / size.to_f64()
+                input[i] = 0.25 + nyquist + 0.2 * std.f64.sin(angle)
+                total += input[i].abs()
+            }
+            assert round_trip(mut fft, input, mut spectrum, mut output)
+            for i in 0..size { assert (input[i] - output[i]).abs() <= 1.0e-10 }
+            if n <= 32 {
+                for k in 0..fft.bins() {
+                    let want_re = 0.0
+                    let want_im = 0.0
+                    for j in 0..size {
+                        let angle = std.f64.TAU * (j * k).to_f64() / size.to_f64()
+                        want_re += input[j] * std.f64.cos(angle)
+                        want_im -= input[j] * std.f64.sin(angle)
+                    }
+                    let dr = spectrum[k].re - want_re
+                    let di = spectrum[k].im - want_im
+                    assert std.f64.sqrt(dr * dr + di * di) <= 1.0e-10 * std.num.max(1.0, total)
+                }
+            }
+        }
+        let empty = Vec.new<f64>()
+        assert !fft.forward(empty, mut spectrum)
+        assert !fft.inverse(spectrum, mut empty)
+    }
+    assert RealFft.prepare(0) is .None
+    assert RealFft.prepare(3) is .None
+}

@@ -1,0 +1,161 @@
+namespace bruit
+
+@derive(Copy)
+pub enum ResampleQuality { Standard, High }
+
+@derive(Copy)
+pub struct Counts {
+    pub consumed: u64,
+    pub written: u64,
+}
+
+pub struct Resampler {
+    input_rate: u64,
+    output_rate: u64,
+    radius: u64,
+    phase: u64,
+    phases: u64,
+    need: u64,
+    next: u64,
+    padding: u64,
+    draining: bool,
+    weights: Vec<f64>,
+    history: Vec<Frame>,
+}
+
+priv const MAX_PHASES: u64 = 1024
+
+priv fn phase_count(input: u64, output: u64) -> u64 {
+    let a = input
+    let b = output
+    while b != 0 {
+        let next = a % b
+        a = b
+        b = next
+    }
+    std.num.min(output / a, MAX_PHASES)
+}
+
+/// Prepare a stereo, rational-rate converter for positive integer Hz rates.
+/// See J. O. Smith, "Windowed Sinc Interpolation", Physical Audio Signal
+/// Processing. High quality uses 192 Blackman-windowed taps. Common ratios
+/// use their exact rational phases. Longer phase periods use a bounded table.
+pub fn Resampler.prepare(source: u32, target: u32, quality: ResampleQuality) -> Option<Resampler> {
+    if source == 0 || target == 0 { return .None }
+    let radius = if source == target { 0u64 } else if quality is .High { 96u64 } else { 32u64 }
+    let width = radius * 2
+    let phases = phase_count(source.to_u64(), target.to_u64())
+    let weights = Vec.filled((phases + 1) * width, 0.0f64)
+    if width != 0 {
+        let cutoff = 0.96 * std.num.min(1.0, target.to_f64() / source.to_f64())
+        for i in 0..(phases + 1) {
+            make_kernel(mut weights, i, phases, radius, cutoff)
+        }
+    }
+    .Some(Resampler {
+        input_rate: source.to_u64(), output_rate: target.to_u64(), radius: radius,
+        phase: 0, phases: phases, need: radius + 1, next: 0, padding: 0, draining: false,
+        weights: move weights, history: Vec.filled(width, Frame.zero()),
+    })
+}
+
+priv fn make_kernel(mut weights: Vec<f64>, phase: u64, phases: u64, radius: u64, cutoff: f64) {
+    let width = 2 * radius
+    let base = phase * width
+    let fraction = phase.to_f64() / phases.to_f64()
+    let total = 0.0
+    for i in 0..width {
+        let distance = i.to_f64() - (radius - 1).to_f64() - fraction
+        let angle = std.f64.PI * distance * cutoff
+        let sinc = if angle == 0.0 { 1.0 } else { std.f64.sin(angle) / angle }
+        let w = std.f64.PI * distance / radius.to_f64()
+        let window = 0.42 + 0.5 * std.f64.cos(w) + 0.08 * std.f64.cos(2.0 * w)
+        let gain = sinc * window
+        weights[base + i] = gain
+        total += gain
+    }
+    for i in 0..width { weights[base + i] /= total }
+}
+
+/// Number of future input frames required to produce the first centered sample.
+pub fn Resampler.latency_input_frames(r: Resampler) -> u64 { r.radius }
+
+priv fn Resampler.push(mut r: Resampler, frame: Frame) {
+    r.history[r.next] = frame
+    r.next += 1
+    if r.next == r.history.len() { r.next = 0 }
+    r.need -= 1
+}
+
+priv fn Resampler.emit(mut r: Resampler) -> Frame {
+    let width = r.history.len()
+    let phase = (r.phase * r.phases + r.output_rate / 2) / r.output_rate
+    let base = phase * width
+    let left = 0.0
+    let right = 0.0
+    let cursor = r.next
+    for i in 0..width {
+        let gain = r.weights[base + i]
+        let value = r.history[cursor]
+        left += gain * value.left
+        right += gain * value.right
+        cursor += 1
+        if cursor == width { cursor = 0 }
+    }
+    let next = r.phase + r.input_rate
+    r.need = next / r.output_rate
+    r.phase = next % r.output_rate
+    Frame { left: left, right: right }
+}
+
+/// Fill the caller's output slice or stop when more input is needed. Supply the
+/// unconsumed input on the next call. An empty output consumes no input.
+pub fn Resampler.process(mut r: Resampler, input: [Frame], mut output: [Frame]) -> Counts {
+    if r.draining { return Counts { consumed: 0, written: 0 } }
+    if r.radius == 0 {
+        let n = std.num.min(input.len(), output.len())
+        for i in 0..n { output[i] = input[i] }
+        return Counts { consumed: n, written: n }
+    }
+    let used = 0u64
+    let made = 0u64
+    while made < output.len() {
+        while r.need > 0 && used < input.len() {
+            r.push(input[used])
+            used += 1
+        }
+        if r.need != 0 { break }
+        output[made] = r.emit()
+        made += 1
+    }
+    if used != 0 { r.padding = r.radius }
+    Counts { consumed: used, written: made }
+}
+
+/// Finish with zero extension to produce ceil(input_frames * output_rate / input_rate)
+/// total frames. Call until it returns zero with a nonempty destination, then reset.
+pub fn Resampler.drain(mut r: Resampler, mut output: [Frame]) -> u64 {
+    if output.len() == 0 { return 0 }
+    r.draining = true
+    if r.radius == 0 { return 0 }
+    let made = 0u64
+    while made < output.len() {
+        while r.need > 0 && r.padding > 0 {
+            r.push(Frame.zero())
+            r.padding -= 1
+        }
+        if r.need != 0 { break }
+        output[made] = r.emit()
+        made += 1
+    }
+    made
+}
+
+pub fn Resampler.reset(mut r: Resampler) {
+    for i in 0..r.history.len() { r.history[i] = Frame.zero() }
+    r.phase = 0
+    r.need = r.radius + 1
+    r.next = 0
+    r.padding = 0
+    r.draining = false
+}
