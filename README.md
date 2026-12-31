@@ -10,8 +10,12 @@ bruit adds to Blood's own `audio` package, which has synthesizers, a sampler,
 scores and loudness measurement. bruit adds effects that you can chain, precise
 filters, streaming, and playing and recording through a sound card.
 
-There is no code yet. [FEATURES.md](FEATURES.md) lists what we plan to build and
-in which order.
+The core currently provides a prepared stereo low-pass filter.
+[FEATURES.md](FEATURES.md) lists the remaining features.
+
+With Blood 0.0.26 (compiler commit `e111df73`), run `blood test --release`
+from the workspace root. Run the separate capability-free consumer with
+`blood run --release render.main`.
 
 ## Packages
 

@@ -1,0 +1,5 @@
+Package {
+    name: "render"
+    caps: []
+    deps: [Dep { name: "bruit", source: .Path { path: "../.." } }]
+}

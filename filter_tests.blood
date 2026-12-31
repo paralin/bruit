@@ -1,0 +1,57 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn run_filter(mut filter: Filter, input: [Frame], mut output: [Frame]) -> u64 {
+    filter.process(input, mut output)
+}
+
+test "a prepared filter runs 128 and 256 frames without allocating" {
+    let .Some(filter) = Filter.low_pass(48000, 4000.0, 0.7071067811865475) else {
+        assert false
+        return
+    }
+    let input = Vec.filled(256, Frame { left: 1.0, right: 0.0 })
+    let output = Vec.filled(256, Frame.zero())
+    let small_input = Vec.filled(128, Frame { left: 1.0, right: 0.0 })
+    let small_output = Vec.filled(128, Frame.zero())
+    assert run_filter(mut filter, small_input, mut small_output) == 128
+    filter.reset()
+    let prefix = small_output[127].left
+    assert run_filter(mut filter, input, mut output) == 256
+    assert output[127].left.to_bits() == prefix.to_bits()
+    assert output[255].right == 0.0
+    assert filter.latency_frames() == 0
+    assert filter.tail() is .Infinite
+}
+
+test "the low-pass impulse matches its prewarped analog response" {
+    for rate in [44100u32, 48000u32, 96000u32] {
+        let q = 0.7071067811865475
+        let .Some(filter) = Filter.low_pass(rate, 4000.0, q) else {
+            assert false
+            return
+        }
+        let input = Vec.filled(1024, Frame.zero())
+        let output = Vec.filled(1024, Frame.zero())
+        input[0] = Frame { left: 1.0, right: 0.0 }
+        assert run_filter(mut filter, input, mut output) == 1024
+        let angle = std.f64.TAU * 4000.0 / rate.to_f64()
+        let measured_re = 0.0
+        let measured_im = 0.0
+        for i in 0..output.len() {
+            measured_re += output[i].left * std.f64.cos(angle * i.to_f64())
+            measured_im -= output[i].left * std.f64.sin(angle * i.to_f64())
+        }
+        assert measured_re.abs() < 1.0e-6
+        assert (measured_im + q).abs() < 1.0e-6
+        filter.reset()
+        for i in 0..output.len() {
+            let sample = [input[i]]
+            let result = [Frame.zero()]
+            assert run_filter(mut filter, sample, mut result) == 1
+            assert result[0].left.to_bits() == output[i].left.to_bits()
+        }
+    }
+    assert Filter.low_pass(0, 4000.0, 0.7) is .None
+    assert Filter.low_pass(48000, 24000.0, 0.7) is .None
+}

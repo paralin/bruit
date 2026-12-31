@@ -1,0 +1,100 @@
+namespace bruit
+
+@derive(Copy)
+pub struct Frame {
+    pub left: f64,
+    pub right: f64,
+}
+
+pub fn Frame.zero() -> Frame { Frame { left: 0.0, right: 0.0 } }
+
+@derive(Copy)
+pub enum Tail {
+    Finite(u64),
+    Infinite,
+}
+
+priv struct Section {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: Frame,
+    z2: Frame,
+}
+
+pub struct Filter {
+    sections: Vec<Section>,
+}
+
+priv fn section(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Section {
+    Section {
+        b0: b0 / a0, b1: b1 / a0, b2: b2 / a0,
+        a1: a1 / a0, a2: a2 / a0, z1: Frame.zero(), z2: Frame.zero(),
+    }
+}
+
+/// Prepare a stereo low-pass using the bilinear coefficients in the W3C Audio EQ Cookbook.
+pub fn Filter.low_pass(rate: u32, cutoff: f64, q: f64) -> Option<Filter> {
+    if !valid_cutoff(rate, cutoff) || !std.f64.is_finite(q) || q <= 0.0 { return .None }
+    let angle = std.f64.TAU * cutoff / rate.to_f64()
+    let s = std.f64.sin(angle * 0.5)
+    let b0 = s * s
+    let c = std.f64.cos(angle)
+    let alpha = std.f64.sin(angle) / (2.0 * q)
+    let stage = section(b0, 2.0 * b0, b0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+    if !stage.stable() { return .None }
+    .Some(Filter { sections: Vec.filled(1, stage) })
+}
+
+priv fn valid_cutoff(rate: u32, freq: f64) -> bool {
+    freq > 0.0 && freq < 0.5 * rate.to_f64()
+}
+
+priv fn Section.stable(s: Section) -> bool {
+    std.f64.is_finite(s.b0) && std.f64.is_finite(s.b1) && std.f64.is_finite(s.b2)
+        && s.a2.abs() < 1.0 && s.a1.abs() < 1.0 + s.a2
+}
+
+priv fn suppress_denormal(x: f64) -> f64 {
+    if x.abs() < std.f64.MIN_POSITIVE { 0.0 } else { x }
+}
+
+priv fn Section.step(mut s: Section, x: Frame) -> Frame {
+    let y = Frame {
+        left: s.b0 * x.left + s.z1.left,
+        right: s.b0 * x.right + s.z1.right,
+    }
+    s.z1 = Frame {
+        left: suppress_denormal(s.b1 * x.left - s.a1 * y.left + s.z2.left),
+        right: suppress_denormal(s.b1 * x.right - s.a1 * y.right + s.z2.right),
+    }
+    s.z2 = Frame {
+        left: suppress_denormal(s.b2 * x.left - s.a2 * y.left),
+        right: suppress_denormal(s.b2 * x.right - s.a2 * y.right),
+    }
+    y
+}
+
+/// Process the prefix fitting both slices. The caller retains any unconsumed input.
+pub fn Filter.process(mut filter: Filter, input: [Frame], mut output: [Frame]) -> u64 {
+    let frames = std.num.min(input.len(), output.len())
+    for i in 0..frames {
+        let value = input[i]
+        for k in 0..filter.sections.len() { value = filter.sections[k].step(value) }
+        output[i] = value
+    }
+    frames
+}
+
+pub fn Filter.reset(mut filter: Filter) {
+    for k in 0..filter.sections.len() {
+        filter.sections[k].z1 = Frame.zero()
+        filter.sections[k].z2 = Frame.zero()
+    }
+}
+
+pub fn Filter.latency_frames(filter: Filter) -> u64 { 0 }
+
+pub fn Filter.tail(filter: Filter) -> Tail { .Infinite }
