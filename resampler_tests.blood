@@ -98,3 +98,25 @@ test "the high-quality resampler preserves 1 kHz and rejects the 23 kHz alias" {
     let ready = convert(mut r, next, mut output)
     assert ready.consumed == 1 && ready.written == 1
 }
+
+test "a long phase period keeps a 10 kHz tone free of phase-rounding noise" {
+    let .Some(r) = Resampler.prepare(48000, 48557, .High) else {
+        assert false
+        return
+    }
+    let input = Vec.filled(9600, Frame.zero())
+    let output = Vec.filled(9600, Frame.zero())
+    for i in 0..input.len() {
+        let x = std.f64.sin(std.f64.TAU * 10000.0 * i.to_f64() / 48000.0)
+        input[i] = Frame { left: x, right: 0.0 }
+    }
+    let counts = convert(mut r, input, mut output)
+    assert counts.written > 9000
+    let worst = 0.0
+    for i in 200..9000 {
+        let want = std.f64.sin(std.f64.TAU * 10000.0 * i.to_f64() / 48557.0)
+        worst = std.num.max(worst, (output[i].left - want).abs())
+        assert output[i].right == 0.0
+    }
+    assert worst <= 0.00001
+}
