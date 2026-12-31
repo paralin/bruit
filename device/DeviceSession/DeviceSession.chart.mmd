@@ -1,0 +1,29 @@
+---
+title: "Open, stop and reopen an audio endpoint"
+---
+stateDiagram-v2
+  s0: No device session
+  s1: Session ready to start
+  s2: Waiting for the device to stop
+  s3: Device transfers audio
+  s4: Session needs close or recovery
+  s5: Device transfers audio, callback holds frames
+  s6: Waiting for the device to stop, callback holds frames
+  s7: Session needs close or recovery, callback holds frames
+  [*] --> s0
+  s0 --> s1: Open a selected endpoint
+  s1 --> s2: Request close
+  s1 --> s3: Start callbacks
+  s2 --> s0: Release buffers
+  s2 --> s4: Keep buffers for retry
+  s3 --> s2: Request close
+  s3 --> s4: Device stops unexpectedly
+  s3 --> s5: Callback begins
+  s4 --> s2: Request close
+  s5 --> s3: Callback releases frames
+  s5 --> s6: Request close
+  s5 --> s7: Device stops unexpectedly
+  s6 --> s2: Callback releases frames
+  s6 --> s7: Keep buffers for retry
+  s7 --> s4: Callback releases frames
+  s7 --> s6: Request close

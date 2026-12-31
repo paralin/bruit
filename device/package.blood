@@ -1,0 +1,13 @@
+Package {
+    name: "bruit.device"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bruit_device_*"]
+        common: Link { c_sources: ["device.c"], libs: ["portaudio"] }
+        macos: Link {
+            c_flags: ["-std=c11", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+        linux: Link { c_flags: ["-std=c11", "-pthread"], ld_flags: ["-pthread"] }
+    }
+}
