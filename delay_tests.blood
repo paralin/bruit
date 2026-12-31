@@ -1,0 +1,66 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn delay_block(mut delay: Delay, input: [Frame], mut output: [Frame]) -> u64 {
+    delay.process(input, mut output)
+}
+
+test "feedback delay produces exact repeats and filters the loop" {
+    let config = DelayConfig { seconds: 0.004, max_seconds: 0.020, feedback: 0.5,
+        loop_cutoff_hz: 0.0, mix: 1.0 }
+    let .Some(delay) = Delay.prepare(1000, config) else {
+        assert false
+        return
+    }
+    let input = Vec.filled(256, Frame.zero())
+    input[0].left = 1.0
+    let output = Vec.filled(256, Frame.zero())
+    assert delay_block(mut delay, input, mut output) == 256
+    for i in 0..20 {
+        let expected = if i != 0 && i % 4 == 0 { std.f64.pow(0.5, (i / 4 - 1).to_f64()) } else { 0.0 }
+        assert output[i].left == expected
+        assert output[i].right == 0.0
+    }
+    delay.reset()
+    let short_input = Vec.filled(128, Frame.zero())
+    let short_out = Vec.filled(128, Frame.zero())
+    short_input[0].left = 1.0
+    assert delay_block(mut delay, short_input, mut short_out) == 128
+    for i in 0..128 { assert short_out[i].left.to_bits() == output[i].left.to_bits() }
+    config.loop_cutoff_hz = 100.0
+    let .Some(damped) = Delay.prepare(1000, config) else {
+        assert false
+        return
+    }
+    assert delay_block(mut damped, input, mut output) == 256
+    assert output[4].left == 1.0 && output[8].left > 0.0 && output[8].left < 0.5
+    assert output[9].left > 0.0
+}
+
+test "stereo modulation moves delays and a two-stage phaser moves its notch" {
+    let config = DelayConfig { seconds: 0.015, max_seconds: 0.040, feedback: 0.0,
+        loop_cutoff_hz: 0.0, mix: 1.0 }
+    let .Some(chorus) = Delay.modulated(1000, config, DelayModulation {
+        rate_hz: 0.0, depth_seconds: 0.004, stereo_offset_turns: 0.25,
+    }) else {
+        assert false
+        return
+    }
+    let input = Vec.filled(256, Frame.zero())
+    let output = Vec.filled(256, Frame.zero())
+    input[0] = Frame { left: 1.0, right: 1.0 }
+    assert delay_block(mut chorus, input, mut output) == 256
+    assert output[15].left == 1.0 && output[19].right == 1.0
+    assert chorus.set_time(0.010)
+    assert chorus.set_mix(0.0)
+    for hz in [2000.0f64, 7000.0] {
+        let .Some(phaser) = Phaser.prepare(48000, PhaserConfig { stages: 2, low_hz: hz, high_hz: hz,
+            rate_hz: 0.0, stereo_offset_turns: 0.0, feedback: 0.0, mix: 0.5 }) else {
+            assert false
+            return
+        }
+        for i in 0..256 { input[i].left = std.f64.sin(std.f64.TAU * hz * i.to_f64() / 48000.0) }
+        assert phaser.process(input, mut output) == 256
+        assert output[255].left.abs() < 1.0e-6
+    }
+}

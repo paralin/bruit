@@ -27,6 +27,8 @@ pub enum Processor {
     Waveshaper(Waveshaper),
     Reducer(Reducer),
     Ladder(Ladder),
+    Delay(Delay),
+    Phaser(Phaser),
 }
 
 priv fn processor_step(mut stage: Processor, x: Frame) -> Frame {
@@ -70,6 +72,16 @@ priv fn processor_step(mut stage: Processor, x: Frame) -> Frame {
             stage = .Ladder(move p)
             y
         }
+        .Delay(p) => {
+            let y = delay_step(mut p, x)
+            stage = .Delay(move p)
+            y
+        }
+        .Phaser(p) => {
+            let y = phaser_step(mut p, x)
+            stage = .Phaser(move p)
+            y
+        }
     }
 }
 
@@ -104,6 +116,14 @@ priv fn processor_reset(mut stage: Processor) {
             p.reset()
             stage = .Ladder(move p)
         }
+        .Delay(p) => {
+            p.reset()
+            stage = .Delay(move p)
+        }
+        .Phaser(p) => {
+            p.reset()
+            stage = .Phaser(move p)
+        }
     }
 }
 
@@ -115,6 +135,8 @@ priv fn processor_timing(stage: Processor) -> (u64, Tail) {
         .Waveshaper(p) => (p.latency_frames(), p.tail()),
         .Reducer(p) => (p.latency_frames(), p.tail()),
         .Ladder(p) => (p.latency_frames(), p.tail()),
+        .Delay(p) => (p.latency_frames(), p.tail()),
+        .Phaser(p) => (p.latency_frames(), p.tail()),
         .Compressor(_) | .Gate(_) => (0, .Finite(0)),
     }
 }

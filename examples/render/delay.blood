@@ -1,0 +1,22 @@
+namespace render
+
+priv fn delay_fixture(size: u64) -> bool {
+    let .Some(delay) = bruit.Delay.modulated(48000, bruit.DelayConfig {
+        seconds: 0.012, max_seconds: 0.030, feedback: 0.35, loop_cutoff_hz: 3200.0, mix: 0.4,
+    }, bruit.DelayModulation { rate_hz: 0.5, depth_seconds: 0.002, stereo_offset_turns: 0.25 }) else { return false }
+    let .Some(phaser) = bruit.Phaser.prepare(48000, bruit.PhaserConfig {
+        stages: 4, low_hz: 400.0, high_hz: 2400.0, rate_hz: 0.3,
+        stereo_offset_turns: 0.25, feedback: 0.2, mix: 0.5,
+    }) else { return false }
+    let stages = Vec.new<bruit.Processor>()
+    stages.push(bruit.Processor.Delay(move delay))
+    stages.push(bruit.Processor.Phaser(move phaser))
+    let .Some(chain) = bruit.Chain.prepare(move stages) else { return false }
+    let input = Vec.filled(size, bruit.Frame { left: 0.12, right: 0.0 })
+    let output = Vec.filled(size, bruit.Frame.zero())
+    run_effect_chain(mut chain, input, mut output)
+}
+
+pub fn delay() -> u8 {
+    if delay_fixture(128) && delay_fixture(256) { 0 } else { 1 }
+}

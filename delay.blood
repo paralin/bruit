@@ -1,0 +1,243 @@
+namespace bruit
+
+priv struct DelayRing {
+    frames: Vec<Frame>,
+    head: u64,
+}
+
+priv fn delay_ring(length: u64) -> DelayRing {
+    DelayRing { frames: Vec.filled(length, Frame.zero()), head: 0 }
+}
+
+// Callers prepare a ring with capacity beyond the greatest requested tap.
+// A delay of one refers to the last frame written.
+priv fn delay_tap(ring: DelayRing, frames: f64) -> Frame {
+    let n = ring.frames.len()
+    let base = frames.to_u64()
+    let part = frames - base.to_f64()
+    let now = (ring.head + n - base) % n
+    let older = if now == 0 { n - 1 } else { now - 1 }
+    let a = ring.frames[now]
+    let b = ring.frames[older]
+    Frame { left: a.left + part * (b.left - a.left), right: a.right + part * (b.right - a.right) }
+}
+
+priv fn delay_write(mut ring: DelayRing, input: Frame) {
+    ring.frames[ring.head] = input
+    ring.head += 1
+    if ring.head == ring.frames.len() { ring.head = 0 }
+}
+
+priv fn clear_delay(mut ring: DelayRing) {
+    for i in 0..ring.frames.len() { ring.frames[i] = Frame.zero() }
+    ring.head = 0
+}
+
+@derive(Copy)
+pub struct DelayConfig {
+    pub seconds: f64,
+    pub max_seconds: f64,
+    pub feedback: f64,
+    pub loop_cutoff_hz: f64,
+    pub mix: f64,
+}
+
+@derive(Copy)
+pub struct DelayModulation {
+    pub rate_hz: f64,
+    pub depth_seconds: f64,
+    pub stereo_offset_turns: f64,
+}
+
+pub struct Delay {
+    ring: DelayRing,
+    time: Slew,
+    mix: Slew,
+    rate: f64,
+    max_frames: f64,
+    feedback: f64,
+    damping: f64,
+    loop_state: Frame,
+    phases: Modulator,
+    depth: f64,
+    stereo_offset: f64,
+}
+
+@derive(Copy)
+priv struct Modulator {
+    phase: f64,
+    increment: f64,
+}
+
+priv fn modulator(rate: u32, hz: f64) -> Option<Modulator> {
+    if rate == 0 || !(hz >= 0.0 && hz < rate.to_f64() * 0.5) { return .None }
+    .Some(Modulator { phase: 0.0, increment: hz / rate.to_f64() })
+}
+
+priv fn advance_phase(mut m: Modulator) -> f64 {
+    let at = m.phase
+    m.phase += m.increment
+    if m.phase >= 1.0 { m.phase -= 1.0 }
+    at
+}
+
+priv fn mix_frame(dry: Frame, wet: Frame, mix: f64) -> Frame {
+    Frame { left: dry.left + mix * (wet.left - dry.left), right: dry.right + mix * (wet.right - dry.right) }
+}
+
+priv fn valid_mix(mix: f64) -> bool { mix >= 0.0 && mix <= 1.0 }
+
+/// Prepare a fractional feedback delay with a one-pole low-pass in its loop.
+/// Zero loop cutoff bypasses filtering. Delay time is an effect, not transport latency.
+pub fn Delay.prepare(rate: u32, config: DelayConfig) -> Option<Delay> {
+    Delay.modulated(rate, config, DelayModulation { rate_hz: 0.0, depth_seconds: 0.0, stereo_offset_turns: 0.0 })
+}
+
+/// Set a short base delay for flanging or a longer one for chorus.
+/// Linear interpolation and sinusoidal modulation follow J. O. Smith,
+/// Physical Audio Signal Processing, "Time-Varying Delay-Line Reads".
+pub fn Delay.modulated(rate: u32, config: DelayConfig, mod: DelayModulation) -> Option<Delay> {
+    let .Some(clock) = modulator(rate, mod.rate_hz) else { return .None }
+    let hz = rate.to_f64()
+    let maximum = config.max_seconds * hz
+    let center = config.seconds * hz
+    let depth = mod.depth_seconds * hz
+    if !(maximum >= 1.0 && maximum < 16777216.0)
+        || !(depth >= 0.0 && center - depth >= 1.0 && center + depth <= maximum)
+        || !(config.feedback.abs() < 1.0) || !valid_mix(config.mix)
+        || !(config.loop_cutoff_hz >= 0.0 && config.loop_cutoff_hz <= hz * 0.5)
+        || !(mod.stereo_offset_turns >= -1.0 && mod.stereo_offset_turns <= 1.0) { return .None }
+    let .Some(time) = Slew.prepare(center, 0.25) else { return .None }
+    let .Some(mix) = Slew.prepare(config.mix, 0.01) else { return .None }
+    let damping = if config.loop_cutoff_hz == 0.0 { 0.0 }
+        else { std.f64.exp(-std.f64.TAU * config.loop_cutoff_hz / hz) }
+    .Some(Delay {
+        ring: delay_ring(std.f64.ceil(maximum).to_u64() + 2),
+        time: time, mix: mix, rate: hz, max_frames: maximum, feedback: config.feedback,
+        damping: damping, loop_state: Frame.zero(),
+        phases: clock, depth: depth, stereo_offset: mod.stereo_offset_turns,
+    })
+}
+
+pub fn Delay.set_time(mut d: Delay, seconds: f64) -> bool {
+    let frames = seconds * d.rate
+    if !(frames - d.depth >= 1.0 && frames + d.depth <= d.max_frames) { return false }
+    d.time.retarget(frames)
+}
+
+pub fn Delay.set_mix(mut d: Delay, mix: f64) -> bool { valid_mix(mix) && d.mix.retarget(mix) }
+
+priv fn delay_step(mut d: Delay, x: Frame) -> Frame {
+    let center = d.time.sample()
+    let wet = if d.depth == 0.0 { delay_tap(d.ring, center) } else {
+        let phase = advance_phase(mut d.phases)
+        let left = center + d.depth * std.f64.sin(std.f64.TAU * phase)
+        let right = center + d.depth * std.f64.sin(std.f64.TAU * (phase + d.stereo_offset))
+        Frame { left: delay_tap(d.ring, left).left, right: delay_tap(d.ring, right).right }
+    }
+    d.loop_state.left = envelope(d.loop_state.left, wet.left, d.damping)
+    d.loop_state.right = envelope(d.loop_state.right, wet.right, d.damping)
+    delay_write(mut d.ring, Frame {
+        left: x.left + d.feedback * d.loop_state.left,
+        right: x.right + d.feedback * d.loop_state.right,
+    })
+    mix_frame(x, wet, d.mix.sample())
+}
+
+pub fn Delay.process(mut d: Delay, input: [Frame], mut output: [Frame]) -> u64 {
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = delay_step(mut d, input[i]) }
+    n
+}
+
+pub fn Delay.reset(mut d: Delay) {
+    clear_delay(mut d.ring)
+    d.time.reset()
+    d.mix.reset()
+    d.phases.phase = 0.0
+    d.loop_state = Frame.zero()
+}
+
+pub fn Delay.latency_frames(d: Delay) -> u64 { 0 }
+
+pub fn Delay.tail(d: Delay) -> Tail {
+    if d.feedback == 0.0 { .Finite(std.f64.ceil(d.max_frames).to_u64()) } else { .Infinite }
+}
+
+@derive(Copy)
+pub struct PhaserConfig {
+    pub stages: u32,
+    pub low_hz: f64,
+    pub high_hz: f64,
+    pub rate_hz: f64,
+    pub stereo_offset_turns: f64,
+    pub feedback: f64,
+    pub mix: f64,
+}
+
+pub struct Phaser {
+    states: Vec<Frame>,
+    phase: Modulator,
+    stereo: f64,
+    center: f64,
+    span: f64,
+    feedback: f64,
+    previous: Frame,
+    mix: Slew,
+}
+
+/// Cascaded first-order all-pass sections with a delayed feedback path.
+/// Coefficients interpolate in the stable all-pass domain.
+pub fn Phaser.prepare(rate: u32, c: PhaserConfig) -> Option<Phaser> {
+    let .Some(clock) = modulator(rate, c.rate_hz) else { return .None }
+    if c.stages < 2 || c.stages > 32 || c.stages % 2 != 0
+        || !valid_cutoff(rate, c.low_hz) || !valid_cutoff(rate, c.high_hz) || c.low_hz > c.high_hz
+        || !(c.stereo_offset_turns >= -1.0 && c.stereo_offset_turns <= 1.0)
+        || !(c.feedback.abs() < 1.0) || !valid_mix(c.mix) { return .None }
+    let .Some(mix) = Slew.prepare(c.mix, 0.01) else { return .None }
+    let low = phase_coefficient(rate, c.low_hz)
+    let high = phase_coefficient(rate, c.high_hz)
+    .Some(Phaser { states: Vec.filled(c.stages.to_u64(), Frame.zero()), phase: clock,
+        stereo: c.stereo_offset_turns, center: (high + low) * 0.5, span: (high - low) * 0.5,
+        feedback: c.feedback, previous: Frame.zero(), mix: mix })
+}
+
+priv fn phase_coefficient(rate: u32, hz: f64) -> f64 {
+    let warp = std.f64.tan(std.f64.PI * hz / rate.to_f64())
+    (warp - 1.0) / (warp + 1.0)
+}
+
+pub fn Phaser.set_mix(mut p: Phaser, mix: f64) -> bool { valid_mix(mix) && p.mix.retarget(mix) }
+
+priv fn phaser_step(mut p: Phaser, x: Frame) -> Frame {
+    let angle = std.f64.TAU * advance_phase(mut p.phase)
+    let al = p.center + p.span * std.f64.sin(angle)
+    let ar = p.center + p.span * std.f64.sin(angle + std.f64.TAU * p.stereo)
+    let stage = Frame { left: x.left + p.feedback * p.previous.left, right: x.right + p.feedback * p.previous.right }
+    for i in 0..p.states.len() {
+        let out = Frame { left: al * stage.left + p.states[i].left, right: ar * stage.right + p.states[i].right }
+        p.states[i] = Frame {
+            left: suppress_denormal(stage.left - al * out.left),
+            right: suppress_denormal(stage.right - ar * out.right),
+        }
+        stage = out
+    }
+    p.previous = stage
+    mix_frame(x, stage, p.mix.sample())
+}
+
+pub fn Phaser.process(mut p: Phaser, input: [Frame], mut output: [Frame]) -> u64 {
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = phaser_step(mut p, input[i]) }
+    n
+}
+
+pub fn Phaser.reset(mut p: Phaser) {
+    for i in 0..p.states.len() { p.states[i] = Frame.zero() }
+    p.phase.phase = 0.0
+    p.previous = Frame.zero()
+    p.mix.reset()
+}
+
+pub fn Phaser.latency_frames(p: Phaser) -> u64 { 0 }
+pub fn Phaser.tail(p: Phaser) -> Tail { .Infinite }
