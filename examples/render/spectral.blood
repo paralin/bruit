@@ -1,0 +1,24 @@
+namespace render
+
+@budget(max_heap_allocs: 0)
+priv fn run_spectral(mut stream: bruit.SpectralStream, input: [bruit.Frame], mut output: [bruit.Frame]) -> bool {
+    let energy = 0.0
+    for i in 0..(2880000 / input.len()) {
+        if stream.push(input) != input.len() || !stream.synthesize() || stream.pull(mut output) != output.len() {
+            return false
+        }
+        energy += output[0].left.abs()
+    }
+    energy > 0.0 && output[0].right == 0.0
+}
+
+priv fn spectral_fixture(hop: u32) -> bool {
+    let .Some(s) = bruit.SpectralStream.prepare(512, hop) else { return false }
+    let input = Vec.filled(hop.to_u64(), bruit.Frame { left: 0.25, right: 0.0 })
+    let output = Vec.filled(hop.to_u64(), bruit.Frame.zero())
+    run_spectral(mut s, input, mut output)
+}
+
+pub fn spectral() -> u8 {
+    if spectral_fixture(128) && spectral_fixture(256) { 0 } else { 1 }
+}

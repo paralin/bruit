@@ -1,0 +1,160 @@
+namespace bruit
+
+@derive(Copy)
+pub struct StereoBin {
+    pub left: Bin,
+    pub right: Bin,
+}
+
+pub fn StereoBin.zero() -> StereoBin {
+    StereoBin { left: Bin { re: 0.0, im: 0.0 }, right: Bin { re: 0.0, im: 0.0 } }
+}
+
+@derive(Copy)
+priv enum SpectralState {
+    Collecting(u64),
+    Spectrum,
+    Output(u64),
+    Done,
+}
+
+pub struct SpectralStream {
+    fft: RealFft,
+    window: Vec<f64>,
+    input: Vec<Frame>,
+    overlap: Vec<Frame>,
+    time: Vec<f64>,
+    temp: Vec<Bin>,
+    spectrum: Vec<StereoBin>,
+    hop: u64,
+    head: u64,
+    next: u64,
+    state: SpectralState,
+    finish_left: Option<u64>,
+    seen: bool,
+}
+
+/// Prepare a square-root Hann analysis/synthesis pair and a constant-overlap
+/// normalization as in J. O. Smith, Spectral Audio Signal Processing,
+/// "Weighted Overlap Add". The hop must divide the power-of-two size and
+/// must be no more than half the size.
+pub fn SpectralStream.prepare(size: u32, hop: u32) -> Option<SpectralStream> {
+    if size < 4 || hop == 0 || hop > size / 2 || size % hop != 0 { return .None }
+    let .Some(fft) = RealFft.prepare(size) else { return .None }
+    let n = size.to_u64()
+    let bins = fft.bins()
+    let window = Vec.filled(n, 0.0f64)
+    // sqrt(Hann) is sin(pi*i/N) over the periodic window's sample positions.
+    for i in 0..n { window[i] = std.f64.sin(std.f64.PI * i.to_f64() / n.to_f64()) }
+    .Some(SpectralStream {
+        fft: move fft, window: move window, input: Vec.filled(n, Frame.zero()),
+        overlap: Vec.filled(n, Frame.zero()), time: Vec.filled(n, 0.0f64),
+        temp: Vec.filled(bins, Bin { re: 0.0, im: 0.0 }), spectrum: Vec.filled(bins, StereoBin.zero()),
+        hop: hop.to_u64(), head: 0, next: 0, state: .Collecting(0), finish_left: .None, seen: false,
+    })
+}
+
+/// Output includes this many pre-roll frames before the first aligned input frame.
+/// A new spectrum becomes available after each complete input hop.
+pub fn SpectralStream.latency_frames(s: SpectralStream) -> u64 { s.window.len() - s.hop }
+
+pub fn SpectralStream.bins(s: SpectralStream) -> u64 { s.spectrum.len() }
+
+priv fn SpectralStream.store_input(mut s: SpectralStream, x: Frame) {
+    s.input[s.next] = x
+    s.next = (s.next + 1) % s.input.len()
+}
+
+priv fn SpectralStream.analyze(mut s: SpectralStream) {
+    let n = s.window.len()
+    for i in 0..n { s.time[i] = s.window[i] * s.input[(s.next + i) % n].left }
+    let _ = s.fft.forward(s.time, mut s.temp)
+    for k in 0..s.temp.len() { s.spectrum[k].left = s.temp[k] }
+    for i in 0..n { s.time[i] = s.window[i] * s.input[(s.next + i) % n].right }
+    let _ = s.fft.forward(s.time, mut s.temp)
+    for k in 0..s.temp.len() { s.spectrum[k].right = s.temp[k] }
+    s.state = .Spectrum
+}
+
+/// Consume up to the next hop. After a spectrum is ready, synthesize and pull
+/// all its output before retrying the unconsumed input.
+pub fn SpectralStream.push(mut s: SpectralStream, input: [Frame]) -> u64 {
+    let .Collecting(filled) = s.state else { return 0 }
+    if s.finish_left is .Some(_) { return 0 }
+    let take = std.num.min(s.hop - filled, input.len())
+    for i in 0..take { s.store_input(input[i]) }
+    if take != 0 { s.seen = true }
+    if filled + take == s.hop { s.analyze() }
+    else { s.state = .Collecting(filled + take) }
+    take
+}
+
+pub fn SpectralStream.bin(s: SpectralStream, k: u64) -> Option<StereoBin> {
+    if s.state is .Spectrum && k < s.spectrum.len() { return .Some(s.spectrum[k]) }
+    .None
+}
+
+pub fn SpectralStream.set_bin(mut s: SpectralStream, k: u64, value: StereoBin) -> bool {
+    if !(s.state is .Spectrum) || k >= s.spectrum.len() { return false }
+    s.spectrum[k] = value
+    true
+}
+
+/// Overlap one pending spectrum into the output. A caller may leave the
+/// spectrum unchanged for reconstruction or replace bins before synthesis.
+pub fn SpectralStream.synthesize(mut s: SpectralStream) -> bool {
+    if !(s.state is .Spectrum) { return false }
+    let n = s.window.len()
+    let scale = 2.0 * s.hop.to_f64() / n.to_f64()
+    for k in 0..s.temp.len() { s.temp[k] = s.spectrum[k].left }
+    let _ = s.fft.inverse(s.temp, mut s.time)
+    for i in 0..n { s.overlap[(s.head + i) % n].left += s.time[i] * s.window[i] * scale }
+    for k in 0..s.temp.len() { s.temp[k] = s.spectrum[k].right }
+    let _ = s.fft.inverse(s.temp, mut s.time)
+    for i in 0..n { s.overlap[(s.head + i) % n].right += s.time[i] * s.window[i] * scale }
+    let limit = if s.finish_left is .Some(left) { std.num.min(s.hop, left) } else { s.hop }
+    s.state = .Output(limit)
+    true
+}
+
+pub fn SpectralStream.pull(mut s: SpectralStream, mut output: [Frame]) -> u64 {
+    let .Output(remaining) = s.state else { return 0 }
+    let take = std.num.min(remaining, output.len())
+    for i in 0..take {
+        output[i] = s.overlap[s.head]
+        s.overlap[s.head] = Frame.zero()
+        s.head = (s.head + 1) % s.overlap.len()
+    }
+    if s.finish_left is .Some(left) { s.finish_left = .Some(left - take) }
+    if take < remaining { s.state = .Output(remaining - take) }
+    else if s.finish_left is .Some(0) { s.state = .Done }
+    else { s.state = .Collecting(0) }
+    take
+}
+
+/// Start or continue finishing after all ready output has been pulled.
+/// A true result exposes the next zero-padded spectrum. Repeat synthesis,
+/// pull and finish until false. Output ends at input length plus latency.
+pub fn SpectralStream.finish(mut s: SpectralStream) -> bool {
+    let .Collecting(filled) = s.state else { return false }
+    if !s.seen {
+        s.state = .Done
+        return false
+    }
+    if s.finish_left is .None { s.finish_left = .Some(s.latency_frames() + filled) }
+    for i in filled..s.hop { s.store_input(Frame.zero()) }
+    s.analyze()
+    true
+}
+
+pub fn SpectralStream.reset(mut s: SpectralStream) {
+    for i in 0..s.window.len() {
+        s.input[i] = Frame.zero()
+        s.overlap[i] = Frame.zero()
+    }
+    s.head = 0
+    s.next = 0
+    s.seen = false
+    s.finish_left = .None
+    s.state = .Collecting(0)
+}

@@ -1,0 +1,70 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn spectral_hop(mut stream: SpectralStream, input: [Frame], mut output: [Frame], suppress: bool) -> bool {
+    if stream.push(input) != input.len() { return false }
+    if suppress {
+        for k in 0..stream.bins() {
+            if !stream.set_bin(k, StereoBin.zero()) { return false }
+        }
+    }
+    stream.synthesize() && stream.pull(mut output) == output.len()
+}
+
+test "overlap-add reconstructs a stereo impulse and tone at both hop sizes" {
+    for hop in [128u32, 256u32] {
+        let .Some(stream) = SpectralStream.prepare(512, hop) else {
+            assert false
+            return
+        }
+        let h = hop.to_u64()
+        let input = Vec.filled(h, Frame.zero())
+        let output = Vec.filled(h, Frame.zero())
+        for block in 0..8 {
+            for i in 0..h {
+                let at = block * h + i
+                input[i] = Frame { left: if at == 24 { 1.0 } else { 0.0 }, right: std.f64.sin(at.to_f64() * 0.39) }
+            }
+            assert spectral_hop(mut stream, input, mut output, false)
+            for i in 0..h {
+                let at = block * h + i
+                let delay = stream.latency_frames()
+                let left = if at == delay + 24 { 1.0 } else { 0.0 }
+                let right = if at < delay { 0.0 } else { std.f64.sin((at - delay).to_f64() * 0.39) }
+                assert (output[i].left - left).abs() < 1.0e-10
+                assert (output[i].right - right).abs() < 1.0e-10
+            }
+        }
+        stream.reset()
+        for block in 0..8 {
+            assert spectral_hop(mut stream, input, mut output, true)
+            for i in 0..h { assert output[i].left == 0.0 && output[i].right == 0.0 }
+        }
+    }
+}
+
+test "spectral streaming handles a partial final hop and constrained output" {
+    let .Some(stream) = SpectralStream.prepare(16, 4) else {
+        assert false
+        return
+    }
+    assert !stream.finish()
+    stream.reset()
+    let input = [Frame { left: 1.0, right: 0.0 }]
+    let output = [Frame.zero()]
+    assert stream.push(input) == 1
+    let j = 0u64
+    while stream.finish() {
+        assert stream.bin(0) is .Some(_)
+        assert stream.push(input) == 0
+        assert stream.synthesize()
+        assert !stream.synthesize()
+        while stream.pull(mut output) > 0 {
+            let want = if j == 12 { 1.0 } else { 0.0 }
+            assert (output[0].left - want).abs() < 1.0e-10
+            j += 1
+        }
+    }
+    assert j == 13
+    assert stream.push(input) == 0
+}
