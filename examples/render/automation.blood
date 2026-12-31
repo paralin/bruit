@@ -1,0 +1,53 @@
+namespace render
+
+@derive(Copy)
+priv enum Event { Gain(f64), Filter(bruit.BiquadTarget), Note(bool) }
+
+@budget(max_heap_allocs: 0)
+priv fn run_automation(mut events: bruit.Timeline<Event>, mut voice: bruit.NoiseVoice,
+    mut filter: bruit.SmoothedBiquad, mut gain: bruit.Slew, mut block: [bruit.Frame]) -> f64 {
+    let frame = 0u64
+    let sum = 0.0
+    for i in 0..(2880000 / block.len()) {
+        for j in 0..block.len() {
+            while events.take_through(frame) is .Some(event) {
+                match event.value {
+                    .Gain(level) => { let _ = gain.retarget(level) }
+                    .Filter(target) => filter.retarget(target),
+                    .Note(on) => voice.set_gate(on),
+                }
+            }
+            let x = voice.sample()
+            let y = filter.sample(bruit.Frame { left: x, right: x })
+            block[j] = bruit.Frame { left: y.left * gain.sample(), right: y.right }
+            frame += 1
+        }
+        sum += block[0].left.abs()
+    }
+    sum
+}
+
+priv fn fixture(block_size: u64) -> bool {
+    let .Some(low) = bruit.BiquadTarget.prepare(48000, 3000.0, 0.707, .LowPass) else { return false }
+    let .Some(high) = bruit.BiquadTarget.prepare(48000, 9000.0, 0.707, .LowPass) else { return false }
+    let .Some(filter) = bruit.SmoothedBiquad.prepare(low, 0.002) else { return false }
+    let .Some(gain) = bruit.Slew.prepare(0.0, 0.001) else { return false }
+    let voice = bruit.NoiseVoice.prepare(27, 4)
+    let events = Vec.new<bruit.Timed<Event>>()
+    for i in 0..60 {
+        let start = i * 48000 + 5
+        events.push(bruit.Timed { frame: start, value: .Note(true) })
+        events.push(bruit.Timed { frame: start, value: .Gain(0.5) })
+        events.push(bruit.Timed { frame: start + 1281, value: .Filter(high) })
+        events.push(bruit.Timed { frame: start + 1764, value: .Filter(low) })
+        events.push(bruit.Timed { frame: start + 24000, value: .Gain(0.0) })
+        events.push(bruit.Timed { frame: start + 24100, value: .Note(false) })
+    }
+    let .Some(timeline) = bruit.Timeline.prepare(move events) else { return false }
+    let output = Vec.filled(block_size, bruit.Frame.zero())
+    run_automation(mut timeline, mut voice, mut filter, mut gain, mut output) > 0.0
+}
+
+pub fn automation() -> u8 {
+    if fixture(128) && fixture(256) { 0 } else { 1 }
+}

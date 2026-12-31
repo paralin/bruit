@@ -14,12 +14,17 @@ pub enum Tail {
     Infinite,
 }
 
-priv struct Section {
+@derive(Copy)
+pub struct BiquadTarget {
     b0: f64,
     b1: f64,
     b2: f64,
     a1: f64,
     a2: f64,
+}
+
+priv struct Section {
+    target: BiquadTarget,
     z1: Frame,
     z2: Frame,
 }
@@ -30,8 +35,8 @@ pub struct Filter {
 
 priv fn section(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Section {
     Section {
-        b0: b0 / a0, b1: b1 / a0, b2: b2 / a0,
-        a1: a1 / a0, a2: a2 / a0, z1: Frame.zero(), z2: Frame.zero(),
+        target: BiquadTarget { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 },
+        z1: Frame.zero(), z2: Frame.zero(),
     }
 }
 
@@ -54,6 +59,12 @@ pub fn Filter.low_pass(rate: u32, cutoff: f64, q: f64) -> Option<Filter> {
 /// Apply the W3C Audio EQ Cookbook coefficients (https://www.w3.org/TR/audio-eq-cookbook/).
 /// Peak and shelf gains are in dB. Shelves use monotonic slope S=1 and ignore Q.
 pub fn Filter.biquad(rate: u32, cutoff: f64, q: f64, kind: Biquad) -> Option<Filter> {
+    let .Some(target) = BiquadTarget.prepare(rate, cutoff, q, kind) else { return .None }
+    .Some(Filter { sections: Vec.filled(1, Section { target: target, z1: Frame.zero(), z2: Frame.zero() }) })
+}
+
+/// Prepare stable normalized coefficients without allocating filter state.
+pub fn BiquadTarget.prepare(rate: u32, cutoff: f64, q: f64, kind: Biquad) -> Option<BiquadTarget> {
     if !valid_cutoff(rate, cutoff) || !std.f64.is_finite(q) || q <= 0.0 { return .None }
     let angle = std.f64.TAU * cutoff / rate.to_f64()
     let c = std.f64.cos(angle)
@@ -82,7 +93,7 @@ pub fn Filter.biquad(rate: u32, cutoff: f64, q: f64, kind: Biquad) -> Option<Fil
         .HighShelf(db) => shelf(db, c, sine, true),
     }
     if !stable(stage) { return .None }
-    .Some(Filter { sections: Vec.filled(1, stage) })
+    .Some(stage.target)
 }
 
 priv fn shelf(db: f64, cosine: f64, sine: f64, high: bool) -> Section {
@@ -101,33 +112,33 @@ priv fn valid_cutoff(rate: u32, freq: f64) -> bool {
 }
 
 priv fn stable(s: Section) -> bool {
-    std.f64.is_finite(s.b0) && std.f64.is_finite(s.b1) && std.f64.is_finite(s.b2)
-        && s.a2.abs() < 1.0 && s.a1.abs() < 1.0 + s.a2
+    std.f64.is_finite(s.target.b0) && std.f64.is_finite(s.target.b1) && std.f64.is_finite(s.target.b2)
+        && s.target.a2.abs() < 1.0 && s.target.a1.abs() < 1.0 + s.target.a2
 }
 
 priv fn suppress_denormal(x: f64) -> f64 {
     if x.abs() < std.f64.MIN_POSITIVE { 0.0 } else { x }
 }
 
-priv fn Section.step(mut s: Section, x: Frame) -> Frame {
+priv fn biquad_step(mut s: Section, x: Frame) -> Frame {
     let y = Frame {
-        left: s.b0 * x.left + s.z1.left,
-        right: s.b0 * x.right + s.z1.right,
+        left: s.target.b0 * x.left + s.z1.left,
+        right: s.target.b0 * x.right + s.z1.right,
     }
     s.z1 = Frame {
-        left: suppress_denormal(s.b1 * x.left - s.a1 * y.left + s.z2.left),
-        right: suppress_denormal(s.b1 * x.right - s.a1 * y.right + s.z2.right),
+        left: suppress_denormal(s.target.b1 * x.left - s.target.a1 * y.left + s.z2.left),
+        right: suppress_denormal(s.target.b1 * x.right - s.target.a1 * y.right + s.z2.right),
     }
     s.z2 = Frame {
-        left: suppress_denormal(s.b2 * x.left - s.a2 * y.left),
-        right: suppress_denormal(s.b2 * x.right - s.a2 * y.right),
+        left: suppress_denormal(s.target.b2 * x.left - s.target.a2 * y.left),
+        right: suppress_denormal(s.target.b2 * x.right - s.target.a2 * y.right),
     }
     y
 }
 
 priv fn filter_step(mut filter: Filter, x: Frame) -> Frame {
     let value = x
-    for k in 0..filter.sections.len() { value = filter.sections[k].step(value) }
+    for k in 0..filter.sections.len() { value = biquad_step(mut filter.sections[k], value) }
     value
 }
 

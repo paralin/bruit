@@ -1,0 +1,150 @@
+namespace bruit
+
+@derive(Copy)
+pub struct Timed<T> {
+    pub frame: u64,
+    pub value: T,
+}
+
+pub struct Timeline<T> {
+    events: Vec<Timed<T>>,
+    cursor: u64,
+}
+
+/// Accept nondecreasing frame indices. Same-frame events retain input order.
+pub fn Timeline.prepare<T>(move events: Vec<Timed<T>>) -> Option<Timeline<T>> {
+    for i in 1..events.len() {
+        if events[i].frame < events[i - 1].frame { return .None }
+    }
+    .Some(Timeline { events: move events, cursor: 0 })
+}
+
+/// Return the next event due at or before this frame with its original time.
+/// Call until empty before rendering each frame. The caller owns the time base.
+pub fn Timeline.take_through<T: Copy>(mut timeline: Timeline<T>, frame: u64) -> Option<Timed<T>> {
+    let i = timeline.cursor
+    if i == timeline.events.len() || timeline.events[i].frame > frame { return .None }
+    timeline.cursor += 1
+    .Some(timeline.events[i])
+}
+
+pub fn Timeline.reset<T>(mut timeline: Timeline<T>) {
+    timeline.cursor = 0
+}
+
+@derive(Copy)
+pub struct Slew {
+    initial: f64,
+    current: f64,
+    target: f64,
+    delta: f64,
+}
+
+/// Bound the absolute change per sample in the caller's control units.
+pub fn Slew.prepare(initial: f64, max_delta: f64) -> Option<Slew> {
+    if !std.f64.is_finite(initial) || !std.f64.is_finite(max_delta) || max_delta <= 0.0 {
+        return .None
+    }
+    .Some(Slew { initial: initial, current: initial, target: initial, delta: max_delta })
+}
+
+pub fn Slew.retarget(mut s: Slew, target: f64) -> bool {
+    if !std.f64.is_finite(target) { return false }
+    s.target = target
+    true
+}
+
+pub fn Slew.sample(mut s: Slew) -> f64 {
+    let change = s.target - s.current
+    s.current = if change.abs() <= s.delta { s.target }
+        else if change > 0.0 { s.current + s.delta }
+        else { s.current - s.delta }
+    s.current
+}
+
+pub fn Slew.reset(mut s: Slew) {
+    s.current = s.initial
+    s.target = s.initial
+}
+
+pub struct SmoothedBiquad {
+    section: Section,
+    initial: BiquadTarget,
+    target: BiquadTarget,
+    delta: f64,
+}
+
+/// Move every coefficient by at most max_delta per sample. One shared
+/// interpolation fraction keeps the denominator inside the stable region
+/// bounded by the second-order Jury inequalities.
+pub fn SmoothedBiquad.prepare(initial: BiquadTarget, max_delta: f64) -> Option<SmoothedBiquad> {
+    if !std.f64.is_finite(max_delta) || max_delta <= 0.0 { return .None }
+    .Some(SmoothedBiquad {
+        section: Section { target: initial, z1: Frame.zero(), z2: Frame.zero() },
+        initial: initial, target: initial, delta: max_delta,
+    })
+}
+
+pub fn SmoothedBiquad.retarget(mut f: SmoothedBiquad, target: BiquadTarget) {
+    f.target = target
+}
+
+pub fn SmoothedBiquad.sample(mut f: SmoothedBiquad, x: Frame) -> Frame {
+    let a = f.section.target
+    let b = f.target
+    let distance = std.num.max(std.num.max((b.b0 - a.b0).abs(), (b.b1 - a.b1).abs()),
+        std.num.max((b.b2 - a.b2).abs(), std.num.max((b.a1 - a.a1).abs(), (b.a2 - a.a2).abs())))
+    if distance <= f.delta {
+        f.section.target = b
+    } else {
+        let t = f.delta / distance
+        f.section.target = BiquadTarget {
+            b0: a.b0 + t * (b.b0 - a.b0), b1: a.b1 + t * (b.b1 - a.b1),
+            b2: a.b2 + t * (b.b2 - a.b2), a1: a.a1 + t * (b.a1 - a.a1),
+            a2: a.a2 + t * (b.a2 - a.a2),
+        }
+    }
+    biquad_step(mut f.section, x)
+}
+
+pub fn SmoothedBiquad.reset(mut f: SmoothedBiquad) {
+    f.target = f.initial
+    f.section = Section { target: f.initial, z1: Frame.zero(), z2: Frame.zero() }
+}
+
+@derive(Copy)
+pub struct NoiseVoice {
+    initial: u64,
+    state: u64,
+    on: bool,
+}
+
+/// Derive each voice's starting point from the session seed and stable voice ID.
+pub fn NoiseVoice.prepare(seed: u64, voice_id: u64) -> NoiseVoice {
+    let initial = noise_mix(seed ^ noise_mix(voice_id))
+    NoiseVoice { initial: initial, state: initial, on: false }
+}
+
+pub fn NoiseVoice.set_gate(mut voice: NoiseVoice, on: bool) { voice.on = on }
+
+/// The inactive voice emits silence and retains its place in the stream.
+@overflow(wrap)
+pub fn NoiseVoice.sample(mut voice: NoiseVoice) -> f64 {
+    if !voice.on { return 0.0 }
+    voice.state += 0x9e3779b97f4a7c15u64
+    (noise_mix(voice.state) >> 11).to_f64() * (1.0 / 4503599627370496.0) - 1.0
+}
+
+pub fn NoiseVoice.reset(mut voice: NoiseVoice) {
+    voice.state = voice.initial
+    voice.on = false
+}
+
+// SplitMix64 output mix from Steele, Lea and Flood, "Fast Splittable
+// Pseudorandom Number Generators" (2014). The stream serves DSP noise.
+@overflow(wrap)
+priv fn noise_mix(word: u64) -> u64 {
+    let value = (word ^ (word >> 30)) * 0xbf58476d1ce4e5b9u64
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebu64
+    value ^ (value >> 31)
+}

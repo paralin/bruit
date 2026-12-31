@@ -1,0 +1,104 @@
+namespace bruit
+
+@derive(Copy)
+priv enum FixtureEvent { Gain(f64), Filter(BiquadTarget), Note(bool) }
+
+@budget(max_heap_allocs: 0)
+priv fn automate(mut cursor: Timeline<FixtureEvent>, mut gain: Slew, mut filter: SmoothedBiquad,
+    mut voice: NoiseVoice, start: u64, mut output: [Frame]) {
+    for i in 0..output.len() {
+        while cursor.take_through(start + i) is .Some(event) {
+            match event.value {
+                .Gain(db) => { let _ = gain.retarget(db) }
+                .Filter(target) => filter.retarget(target),
+                .Note(on) => voice.set_gate(on),
+            }
+        }
+        let x = voice.sample()
+        let y = filter.sample(Frame { left: x, right: x })
+        let level = gain.sample()
+        output[i] = Frame { left: y.left * level, right: y.right * level }
+    }
+}
+
+test "same-frame controls and note changes survive partitioning and reset" {
+    let .Some(low) = BiquadTarget.prepare(48000, 3000.0, 0.707, .LowPass) else {
+        assert false
+        return
+    }
+    let .Some(high) = BiquadTarget.prepare(48000, 10000.0, 0.707, .LowPass) else {
+        assert false
+        return
+    }
+    let .Some(gain) = Slew.prepare(0.0, 0.1) else {
+        assert false
+        return
+    }
+    let .Some(filter) = SmoothedBiquad.prepare(low, 0.05) else {
+        assert false
+        return
+    }
+    filter.retarget(high)
+    let _ = filter.sample(Frame.zero())
+    let first_target = filter.section.target
+    assert (first_target.b0 - low.b0).abs() <= 0.050000000001
+    assert (first_target.a1 - low.a1).abs() <= 0.050000000001
+    filter.retarget(low)
+    let _ = filter.sample(Frame.zero())
+    assert (filter.section.target.a1 - low.a1).abs() <= 1.0e-12
+    filter.reset()
+    let events = Vec.new<Timed<FixtureEvent>>()
+    events.push(Timed { frame: 2, value: .Note(true) })
+    events.push(Timed { frame: 2, value: .Gain(0.9) })
+    events.push(Timed { frame: 2, value: .Gain(0.2) })
+    events.push(Timed { frame: 5, value: .Filter(high) })
+    events.push(Timed { frame: 6, value: .Filter(low) })
+    events.push(Timed { frame: 7, value: .Gain(0.8) })
+    events.push(Timed { frame: 14, value: .Note(false) })
+    let .Some(cursor) = Timeline.prepare(move events) else {
+        assert false
+        return
+    }
+    let voice = NoiseVoice.prepare(111, 9)
+    let expected = Vec.filled(256, Frame.zero())
+    automate(mut cursor, mut gain, mut filter, mut voice, 0, mut expected)
+    assert expected[0].left == 0.0 && expected[1].left == 0.0 && expected[2].left != 0.0
+    cursor.reset()
+    gain.reset()
+    filter.reset()
+    voice.reset()
+    let offset = 0u64
+    for size in [1u64, 6u64, 121u64, 128u64] {
+        let output = Vec.filled(size, Frame.zero())
+        automate(mut cursor, mut gain, mut filter, mut voice, offset, mut output)
+        for i in 0..size { assert output[i].left.to_bits() == expected[offset + i].left.to_bits() }
+        offset += size
+    }
+    assert offset == 256
+}
+
+test "slews cap a retargeted step and voice randomness does not depend on processing order" {
+    let .Some(slew) = Slew.prepare(0.0, 0.125) else {
+        assert false
+        return
+    }
+    assert slew.retarget(1.0)
+    assert slew.sample() == 0.125
+    assert slew.sample() == 0.25
+    assert slew.retarget(-0.25)
+    assert slew.sample() == 0.125
+    let first = NoiseVoice.prepare(27, 1)
+    let other = NoiseVoice.prepare(27, 2)
+    let again = NoiseVoice.prepare(27, 1)
+    first.set_gate(true)
+    other.set_gate(true)
+    again.set_gate(true)
+    for i in 0..256 {
+        let a = first.sample()
+        let b = other.sample()
+        assert a >= -1.0 && a < 1.0
+        assert a.to_bits() == again.sample().to_bits()
+        assert a.to_bits() != b.to_bits()
+        let _ = other.sample()
+    }
+}
