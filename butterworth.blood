@@ -1,0 +1,93 @@
+namespace bruit
+
+@derive(Copy)
+pub enum Butterworth {
+    LowPass(f64),
+    HighPass(f64),
+    BandPass(f64, f64),
+}
+
+@derive(Copy)
+priv struct Complex {
+    re: f64,
+    im: f64,
+}
+
+priv fn Complex.norm(x: Complex) -> f64 { x.re * x.re + x.im * x.im }
+
+/// Prepare a Butterworth cascade from left-half-plane unit-circle poles, with
+/// bilinear prewarping at the supplied frequencies in Hz. A band-pass doubles
+/// the prototype order. See S. Butterworth, "On the Theory of Filter Amplifiers"
+/// (1930) and the bilinear transform in the W3C Audio EQ Cookbook.
+pub fn Filter.butterworth(rate: u32, order: u32, kind: Butterworth) -> Option<Filter> {
+    if order == 0 { return .None }
+    let (low, high) = match kind {
+        .LowPass(hz) | .HighPass(hz) => (hz, hz),
+        .BandPass(lo, hi) => {
+            if !(lo < hi) { return .None }
+            (lo, hi)
+        }
+    }
+    if !valid_cutoff(rate, low) || !valid_cutoff(rate, high) { return .None }
+    let lo = std.f64.tan(std.f64.PI * low / rate.to_f64())
+    let hi = std.f64.tan(std.f64.PI * high / rate.to_f64())
+    let band = kind is .BandPass(_, _)
+    let high_pass = kind is .HighPass(_)
+    let stages = Vec.new<Section>()
+    if order % 2 == 1 {
+        if band {
+            let bw = hi - lo
+            let mid = lo * hi
+            let a0 = 1.0 + bw + mid
+            stages.push(section(bw, 0.0, -bw, a0, 2.0 * (mid - 1.0), 1.0 - bw + mid))
+        } else {
+            let gain = if high_pass { 1.0 } else { lo }
+            let b1 = if high_pass { -gain } else { gain }
+            stages.push(section(gain, b1, 0.0, 1.0 + lo, lo - 1.0, 0.0))
+        }
+    }
+    for k in 0..(order / 2).to_u64() {
+        let angle = std.f64.PI * (2.0 * k.to_f64() + 1.0) / (2.0 * order.to_f64())
+        let damping = std.f64.sin(angle)
+        if band {
+            add_band_pair(mut stages, damping, std.f64.cos(angle), lo, hi)
+        } else {
+            let square = lo * lo
+            let twice = 2.0 * lo * damping
+            let gain = if high_pass { 1.0 } else { square }
+            let b1 = if high_pass { -2.0 * gain } else { 2.0 * gain }
+            stages.push(section(gain, b1, gain, 1.0 + twice + square,
+                2.0 * (square - 1.0), 1.0 - twice + square))
+        }
+    }
+    for i in 0..stages.len() { if !stable(stages[i]) { return .None } }
+    .Some(Filter { sections: move stages })
+}
+
+// Each complex prototype pole yields two analog band-pass poles. Pair each
+// with its conjugate, and normalize each digital section at band center.
+priv fn add_band_pair(mut stages: Vec<Section>, damping: f64, imag: f64, low: f64, high: f64) {
+    let half_bw = (high - low) * 0.5
+    let middle = low * high
+    let p = Complex { re: -damping * half_bw, im: imag * half_bw }
+    let d = Complex { re: p.re * p.re - p.im * p.im - middle, im: 2.0 * p.re * p.im }
+    let root_im = -std.f64.sqrt((std.f64.sqrt(d.norm()) - d.re) * 0.5)
+    let root_re = d.im / (2.0 * root_im)
+    let far = Complex { re: p.re - root_re, im: p.im - root_im }
+    // The product of the roots is middle. Division avoids cancellation at narrow or skewed bands.
+    let far_norm = far.norm()
+    let near = Complex { re: middle * far.re / far_norm, im: -middle * far.im / far_norm }
+    let angle = 2.0 * std.f64.atan(std.f64.sqrt(middle))
+    stages.push(band_section(far, angle))
+    stages.push(band_section(near, angle))
+}
+
+priv fn band_section(p: Complex, angle: f64) -> Section {
+    let d = (1.0 - p.re) * (1.0 - p.re) + p.im * p.im
+    let a1 = -2.0 * (1.0 - p.norm()) / d
+    let a2 = ((1.0 + p.re) * (1.0 + p.re) + p.im * p.im) / d
+    let re = (1.0 + a2) * std.f64.cos(angle) + a1
+    let im = (1.0 - a2) * std.f64.sin(angle)
+    let gain = std.f64.sqrt(re * re + im * im) / (2.0 * std.f64.sin(angle))
+    section(gain, 0.0, -gain, 1.0, a1, a2)
+}

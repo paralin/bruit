@@ -35,24 +35,72 @@ priv fn section(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Section
     }
 }
 
-/// Prepare a stereo low-pass using the bilinear coefficients in the W3C Audio EQ Cookbook.
+@derive(Copy)
+pub enum Biquad {
+    LowPass,
+    HighPass,
+    BandPass,
+    Notch,
+    Peak(f64),
+    LowShelf(f64),
+    HighShelf(f64),
+}
+
+/// Prepare a stereo low-pass with cutoff in Hz.
 pub fn Filter.low_pass(rate: u32, cutoff: f64, q: f64) -> Option<Filter> {
+    Filter.biquad(rate, cutoff, q, .LowPass)
+}
+
+/// Apply the W3C Audio EQ Cookbook coefficients (https://www.w3.org/TR/audio-eq-cookbook/).
+/// Peak and shelf gains are in dB. Shelves use monotonic slope S=1 and ignore Q.
+pub fn Filter.biquad(rate: u32, cutoff: f64, q: f64, kind: Biquad) -> Option<Filter> {
     if !valid_cutoff(rate, cutoff) || !std.f64.is_finite(q) || q <= 0.0 { return .None }
     let angle = std.f64.TAU * cutoff / rate.to_f64()
-    let s = std.f64.sin(angle * 0.5)
-    let b0 = s * s
     let c = std.f64.cos(angle)
-    let alpha = std.f64.sin(angle) / (2.0 * q)
-    let stage = section(b0, 2.0 * b0, b0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
-    if !stage.stable() { return .None }
+    let sine = std.f64.sin(angle)
+    let alpha = sine / (2.0 * q)
+    let a1 = -2.0 * c
+    let stage = match kind {
+        .LowPass => {
+            let s = std.f64.sin(angle * 0.5)
+            let b = s * s
+            section(b, 2.0 * b, b, 1.0 + alpha, a1, 1.0 - alpha)
+        }
+        .HighPass => {
+            let s = std.f64.cos(angle * 0.5)
+            let b = s * s
+            section(b, -2.0 * b, b, 1.0 + alpha, a1, 1.0 - alpha)
+        }
+        .BandPass => section(alpha, 0.0, -alpha, 1.0 + alpha, a1, 1.0 - alpha),
+        .Notch => section(1.0, a1, 1.0, 1.0 + alpha, a1, 1.0 - alpha),
+        .Peak(db) => {
+            let gain = std.f64.pow(10.0, db / 40.0)
+            section(1.0 + alpha * gain, a1, 1.0 - alpha * gain,
+                1.0 + alpha / gain, a1, 1.0 - alpha / gain)
+        }
+        .LowShelf(db) => shelf(db, c, sine, false),
+        .HighShelf(db) => shelf(db, c, sine, true),
+    }
+    if !stable(stage) { return .None }
     .Some(Filter { sections: Vec.filled(1, stage) })
+}
+
+priv fn shelf(db: f64, cosine: f64, sine: f64, high: bool) -> Section {
+    let a = std.f64.pow(10.0, db / 40.0)
+    let c = if high { -cosine } else { cosine }
+    let sign = if high { -1.0 } else { 1.0 }
+    let p = a + 1.0
+    let m = a - 1.0
+    let r = std.f64.sqrt(2.0 * a) * sine
+    section(a * (p - m * c + r), sign * 2.0 * a * (m - p * c), a * (p - m * c - r),
+        p + m * c + r, -sign * 2.0 * (m + p * c), p + m * c - r)
 }
 
 priv fn valid_cutoff(rate: u32, freq: f64) -> bool {
     freq > 0.0 && freq < 0.5 * rate.to_f64()
 }
 
-priv fn Section.stable(s: Section) -> bool {
+priv fn stable(s: Section) -> bool {
     std.f64.is_finite(s.b0) && std.f64.is_finite(s.b1) && std.f64.is_finite(s.b2)
         && s.a2.abs() < 1.0 && s.a1.abs() < 1.0 + s.a2
 }
@@ -77,15 +125,30 @@ priv fn Section.step(mut s: Section, x: Frame) -> Frame {
     y
 }
 
+priv fn Filter.step(mut filter: Filter, x: Frame) -> Frame {
+    let value = x
+    for k in 0..filter.sections.len() { value = filter.sections[k].step(value) }
+    value
+}
+
 /// Process the prefix fitting both slices. The caller retains any unconsumed input.
 pub fn Filter.process(mut filter: Filter, input: [Frame], mut output: [Frame]) -> u64 {
     let frames = std.num.min(input.len(), output.len())
-    for i in 0..frames {
-        let value = input[i]
-        for k in 0..filter.sections.len() { value = filter.sections[k].step(value) }
-        output[i] = value
-    }
+    for i in 0..frames { output[i] = filter.step(input[i]) }
     frames
+}
+
+/// Run forward and backward over a complete offline buffer. Both passes start at rest.
+/// Samples near the ends include the resulting startup transient.
+pub fn Filter.zero_phase(mut filter: Filter, mut samples: [Frame]) {
+    filter.reset()
+    for i in 0..samples.len() { samples[i] = filter.step(samples[i]) }
+    filter.reset()
+    for i in 0..samples.len() {
+        let j = samples.len() - 1 - i
+        samples[j] = filter.step(samples[j])
+    }
+    filter.reset()
 }
 
 pub fn Filter.reset(mut filter: Filter) {

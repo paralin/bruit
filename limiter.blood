@@ -1,0 +1,100 @@
+namespace bruit
+
+@derive(Copy)
+priv struct Peak {
+    slot: u64,
+    level: f64,
+}
+
+pub struct Limiter {
+    frames: Vec<Frame>,
+    peaks: Vec<Peak>,
+    ceiling: f64,
+    release: f64,
+    gain: f64,
+    cursor: u64,
+    first: u64,
+    count: u64,
+    remaining: u64,
+    draining: bool,
+}
+
+/// Prepare a stereo-linked sample-peak limiter. Release is the exponential
+/// recovery time in seconds (zero for instant recovery). A peak in the next
+/// look-ahead window can reduce the gain immediately. The prepared state
+/// accepts finite samples.
+pub fn Limiter.prepare(rate: u32, look_ahead_frames: u32, ceiling: f64, release_seconds: f64) -> Option<Limiter> {
+    if rate == 0 || ceiling <= 0.0 || !std.f64.is_finite(ceiling)
+        || release_seconds < 0.0 || !std.f64.is_finite(release_seconds) { return .None }
+    let size = look_ahead_frames.to_u64() + 1
+    let coefficient = if release_seconds == 0.0 { 0.0 } else {
+        std.f64.exp(-1.0 / (release_seconds * rate.to_f64()))
+    }
+    .Some(Limiter {
+        frames: Vec.filled(size, Frame.zero()), peaks: Vec.filled(size, Peak { slot: 0, level: 0.0 }),
+        ceiling: ceiling, release: coefficient, gain: 1.0, cursor: 0, first: 0,
+        count: 0, remaining: 0, draining: false,
+    })
+}
+
+// Ascending frame order and descending peak order yield a sliding maximum.
+// Each peak enters and leaves once. One step may evict up to the prepared window size.
+priv fn Limiter.step(mut l: Limiter, x: Frame) -> Frame {
+    let size = l.frames.len()
+    let slot = l.cursor
+    let next = (slot + 1) % size
+    l.frames[slot] = x
+    l.cursor = next
+    let y = l.frames[next]
+
+    if l.count != 0 && l.peaks[l.first].slot == slot {
+        l.first = (l.first + 1) % size
+        l.count -= 1
+    }
+    let level = std.num.max(x.left.abs(), x.right.abs())
+    while l.count != 0 {
+        let back = (l.first + l.count - 1) % size
+        if l.peaks[back].level > level { break }
+        l.count -= 1
+    }
+    l.peaks[(l.first + l.count) % size] = Peak { slot: slot, level: level }
+    l.count += 1
+    let peak = l.peaks[l.first].level
+    let target = if peak > l.ceiling { l.ceiling / peak } else { 1.0 }
+    let recovering = 1.0 - (1.0 - l.gain) * l.release
+    l.gain = std.num.min(target, recovering)
+    Frame { left: y.left * l.gain, right: y.right * l.gain }
+}
+
+pub fn Limiter.latency_frames(l: Limiter) -> u64 { l.frames.len() - 1 }
+
+pub fn Limiter.tail(l: Limiter) -> Tail { .Finite(l.latency_frames()) }
+
+/// Process the prefix fitting both buffers. Reset before starting another stream after drain.
+pub fn Limiter.process(mut l: Limiter, input: [Frame], mut output: [Frame]) -> u64 {
+    if l.draining { return 0 }
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = l.step(input[i]) }
+    if n > 0 { l.remaining = l.latency_frames() }
+    n
+}
+
+/// Finish the stream by feeding silence through the delay. An empty destination makes no progress.
+pub fn Limiter.drain(mut l: Limiter, mut output: [Frame]) -> u64 {
+    if output.len() == 0 { return 0 }
+    l.draining = true
+    let n = std.num.min(l.remaining, output.len())
+    for i in 0..n { output[i] = l.step(Frame.zero()) }
+    l.remaining -= n
+    n
+}
+
+pub fn Limiter.reset(mut l: Limiter) {
+    for i in 0..l.frames.len() { l.frames[i] = Frame.zero() }
+    l.cursor = 0
+    l.first = 0
+    l.count = 0
+    l.remaining = 0
+    l.gain = 1.0
+    l.draining = false
+}

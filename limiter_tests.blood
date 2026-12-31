@@ -1,0 +1,49 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn limit_blocks(mut limiter: Limiter, input: [Frame], mut output: [Frame]) -> u64 {
+    limiter.process(input, mut output)
+}
+
+test "the limiter delays frames and follows the peak of its look-ahead window" {
+    let .Some(limiter) = Limiter.prepare(48000, 8, 0.5, 0.001) else {
+        assert false
+        return
+    }
+    let input = Vec.filled(256, Frame { left: 0.1, right: -0.2 })
+    let output = Vec.filled(256, Frame.zero())
+    input[127] = Frame { left: 0.1, right: -2.0 }
+    input[128] = Frame { left: 1.0, right: 0.0 }
+    assert limiter.latency_frames() == 8
+    assert limiter.tail() is .Finite(8)
+    assert limit_blocks(mut limiter, input, mut output) == 256
+    let expected_gain = 1.0
+    let release = std.f64.exp(-1.0 / 48.0)
+    for i in 0..256 {
+        let start = if i < 8 { 0u64 } else { i - 8 }
+        let peak = 0.0
+        for j in start..(i + 1) {
+            peak = std.num.max(peak, std.num.max(input[j].left.abs(), input[j].right.abs()))
+        }
+        expected_gain = std.num.min(std.num.min(1.0, 0.5 / peak), 1.0 - (1.0 - expected_gain) * release)
+        let frame = if i < 8 { Frame.zero() } else { input[i - 8] }
+        assert (output[i].left - frame.left * expected_gain).abs() <= 1.0e-6
+        assert (output[i].right - frame.right * expected_gain).abs() <= 1.0e-6
+        assert output[i].left.abs() <= 0.500000001
+        assert output[i].right.abs() <= 0.500000001
+    }
+    limiter.reset()
+    let left = Vec.filled(128, Frame.zero())
+    let right = Vec.filled(128, Frame.zero())
+    let block = Vec.filled(128, Frame.zero())
+    for i in 0..128 { block[i] = input[i] }
+    assert limit_blocks(mut limiter, block, mut left) == 128
+    for i in 0..128 { block[i] = input[i + 128] }
+    assert limit_blocks(mut limiter, block, mut right) == 128
+    for i in 0..128 {
+        assert left[i].left.to_bits() == output[i].left.to_bits()
+        assert right[i].right.to_bits() == output[i + 128].right.to_bits()
+    }
+    assert limiter.drain(mut right) == 8
+    assert limiter.drain(mut right) == 0
+}

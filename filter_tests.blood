@@ -26,7 +26,7 @@ test "a prepared filter runs 128 and 256 frames without allocating" {
 
 test "the low-pass impulse matches its prewarped analog response" {
     for rate in [44100u32, 48000u32, 96000u32] {
-        let q = 0.7071067811865475
+        let q: f64 = 0.7071067811865475
         let .Some(filter) = Filter.low_pass(rate, 4000.0, q) else {
             assert false
             return
@@ -54,4 +54,105 @@ test "the low-pass impulse matches its prewarped analog response" {
     }
     assert Filter.low_pass(0, 4000.0, 0.7) is .None
     assert Filter.low_pass(48000, 24000.0, 0.7) is .None
+}
+
+test "the equalizer and Butterworth cascade run at both block sizes" {
+    let output = Vec.filled(256, Frame.zero())
+    let input = Vec.filled(256, Frame { left: 1.0, right: 0.0 })
+    for kind in [Biquad.HighPass, Biquad.BandPass, Biquad.Notch, Biquad.Peak(6.0), Biquad.LowShelf(6.0), Biquad.HighShelf(6.0)] {
+        let .Some(filter) = Filter.biquad(48000, 4000.0, 0.7071067811865475, kind) else {
+            assert false
+            return
+        }
+        assert run_filter(mut filter, input, mut output) == 256
+        assert output[255].right == 0.0
+    }
+    for order in [3u32, 4u32] {
+        for kind in [Butterworth.LowPass(4000.0), Butterworth.HighPass(4000.0), Butterworth.BandPass(2000.0, 8000.0)] {
+            let .Some(filter) = Filter.butterworth(48000, order, kind) else {
+                assert false
+                return
+            }
+            let short = Vec.filled(128, Frame.zero())
+            assert run_filter(mut filter, short, mut output) == 128
+            assert run_filter(mut filter, input, mut output) == 256
+            assert std.f64.is_finite(output[255].left)
+        }
+    }
+}
+
+priv fn response(impulse: [Frame], angle: f64) -> (f64, f64) {
+    let re = 0.0
+    let im = 0.0
+    for i in 0..impulse.len() {
+        let phase = i.to_f64() * angle
+        re += impulse[i].left * std.f64.cos(phase)
+        im -= impulse[i].left * std.f64.sin(phase)
+    }
+    (re, im)
+}
+
+test "biquad responses match their analog prototype at DC and cutoff" {
+    let q: f64 = 0.7071067811865475
+    let a = std.f64.pow(10.0, 6.0 / 40.0)
+    let cases: [(Biquad, f64, f64, f64, f64); 7] = [
+        (Biquad.LowPass, 1.0, 0.0, -q, 0.0),
+        (Biquad.HighPass, 0.0, 0.0, q, 1.0),
+        (Biquad.BandPass, 0.0, 1.0, 0.0, 0.0),
+        (Biquad.Notch, 1.0, 0.0, 0.0, 1.0),
+        (Biquad.Peak(6.0), 1.0, a * a, 0.0, 1.0),
+        (Biquad.LowShelf(6.0), a * a, 0.0, 0.0, 1.0),
+        (Biquad.HighShelf(6.0), 1.0, 0.0, 0.0, a * a),
+    ]
+    let input = Vec.filled(1024, Frame.zero())
+    let output = Vec.filled(1024, Frame.zero())
+    input[0] = Frame { left: 1.0, right: 0.0 }
+    let angle = std.f64.TAU / 12.0
+    for i in 0..7 {
+        let (kind, dc, re, im, nyquist) = cases[i]
+        let .Some(filter) = Filter.biquad(48000, 4000.0, q, kind) else {
+            assert false
+            return
+        }
+        assert run_filter(mut filter, input, mut output) == input.len()
+        let (got_dc, _) = response(output, 0.0)
+        let (got_nyquist, _) = response(output, std.f64.PI)
+        let (got_re, got_im) = response(output, angle)
+        assert (got_dc - dc).abs() < 1.0e-6
+        assert (got_nyquist - nyquist).abs() < 1.0e-6
+        if i < 5 {
+            assert std.f64.sqrt((got_re - re) * (got_re - re) + (got_im - im) * (got_im - im)) < 1.0e-6
+        } else {
+            let shelf_phase = -2.0 * std.f64.atan((a - 1.0) / std.f64.sqrt(2.0 * a))
+            let phase = if i == 5 { shelf_phase } else { -shelf_phase }
+            assert (got_re - a * std.f64.cos(phase)).abs() < 1.0e-6
+            assert (got_im - a * std.f64.sin(phase)).abs() < 1.0e-6
+        }
+    }
+}
+
+test "Butterworth odd and even orders hit both band edges and square the offline gain" {
+    let input = Vec.filled(4096, Frame.zero())
+    let output = Vec.filled(4096, Frame.zero())
+    input[0] = Frame { left: 1.0, right: 0.0 }
+    for order in [3u32, 4u32] {
+        for kind in [Butterworth.LowPass(4000.0), Butterworth.HighPass(4000.0), Butterworth.BandPass(4000.0, 8000.0)] {
+            let .Some(filter) = Filter.butterworth(48000, order, kind) else {
+                assert false
+                return
+            }
+            assert run_filter(mut filter, input, mut output) == input.len()
+            let (re, im) = response(output, std.f64.TAU / 12.0)
+            assert (re * re + im * im - 0.5).abs() < 1.0e-6
+            if kind is .BandPass(_, _) {
+                let (upper_re, upper_im) = response(output, std.f64.TAU / 6.0)
+                assert (upper_re * upper_re + upper_im * upper_im - 0.5).abs() < 1.0e-6
+            }
+            for i in 0..output.len() {
+                output[i] = Frame { left: std.f64.cos(std.f64.TAU * i.to_f64() / 12.0), right: 0.0 }
+            }
+            filter.zero_phase(mut output)
+            assert (output[2040].left - 0.5).abs() < 1.0e-6
+        }
+    }
 }

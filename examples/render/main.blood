@@ -10,15 +10,42 @@ priv fn render_filter(mut filter: bruit.Filter, input: [bruit.Frame], mut output
     checksum
 }
 
-priv fn filter_fixture(block_size: u64) -> bool {
-    let .Some(filter) = bruit.Filter.low_pass(48000, 4000.0, 0.7071067811865475) else { return false }
+priv fn filter_fixture(block_size: u64, cascade: bool) -> bool {
+    let setup = if cascade {
+        bruit.Filter.butterworth(48000, 4, .BandPass(300.0, 8000.0))
+    } else {
+        bruit.Filter.low_pass(48000, 4000.0, 0.7071067811865475)
+    }
+    let .Some(filter) = move setup else { return false }
     let input = Vec.filled(block_size, bruit.Frame { left: 0.25, right: 0.0 })
     let output = Vec.filled(block_size, bruit.Frame.zero())
+    for i in 0..block_size {
+        input[i] = bruit.Frame { left: 0.25 * std.f64.sin(std.f64.TAU * i.to_f64() / 32.0), right: 0.0 }
+    }
     let blocks = 2880000 / block_size
     let checksum = render_filter(mut filter, input, mut output, blocks)
-    checksum > 0.0 && output[0].right == 0.0
+    checksum.abs() > 0.0 && output[0].right == 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_limiter(mut limiter: bruit.Limiter, input: [bruit.Frame], mut output: [bruit.Frame], blocks: u64) -> bool {
+    for i in 0..blocks { if limiter.process(input, mut output) != input.len() { return false } }
+    true
+}
+
+priv fn limiter_fixture(block_size: u64) -> bool {
+    let .Some(limiter) = bruit.Limiter.prepare(48000, 96, 0.5, 0.020) else { return false }
+    let input = Vec.filled(block_size, bruit.Frame { left: 0.25, right: 0.0 })
+    let output = Vec.filled(block_size, bruit.Frame.zero())
+    input[block_size - 1] = bruit.Frame { left: 0.9, right: -1.0 }
+    if !render_limiter(mut limiter, input, mut output, 2880000 / block_size) { return false }
+    if limiter.drain(mut output) != 96 { return false }
+    output[95].right.abs() <= 0.500000001
 }
 
 pub fn main() -> u8 {
-    if filter_fixture(128) && filter_fixture(256) { 0 } else { 1 }
+    for size in [128u64, 256u64] {
+        if !filter_fixture(size, false) || !filter_fixture(size, true) || !limiter_fixture(size) { return 1 }
+    }
+    0
 }
