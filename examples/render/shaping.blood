@@ -1,0 +1,19 @@
+namespace render
+
+priv fn shaping_fixture(size: u64) -> bool {
+    let .Some(shape) = bruit.Waveshaper.prepare(48000, .Soft, 0.5) else { return false }
+    let .Some(reducer) = bruit.Reducer.prepare(12, 2) else { return false }
+    let .Some(ladder) = bruit.Ladder.prepare(48000, 9000.0, 0.5, .LowPass) else { return false }
+    let stages = Vec.new<bruit.Processor>()
+    stages.push(bruit.Processor.Waveshaper(move shape))
+    stages.push(bruit.Processor.Reducer(reducer))
+    stages.push(bruit.Processor.Ladder(move ladder))
+    let .Some(chain) = bruit.Chain.prepare(move stages) else { return false }
+    let input = Vec.filled(size, bruit.Frame { left: 0.65, right: 0.0 })
+    let output = Vec.filled(size, bruit.Frame.zero())
+    run_effect_chain(mut chain, input, mut output)
+}
+
+pub fn shaping() -> u8 {
+    if shaping_fixture(128) && shaping_fixture(256) { 0 } else { 1 }
+}

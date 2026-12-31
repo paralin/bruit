@@ -1,7 +1,7 @@
 namespace render
 
 @budget(max_heap_allocs: 0)
-priv fn run_dynamics(mut chain: bruit.Chain, input: [bruit.Frame], mut output: [bruit.Frame]) -> bool {
+priv fn run_effect_chain(mut chain: bruit.Chain, input: [bruit.Frame], mut output: [bruit.Frame]) -> bool {
     for i in 0..(2880000 / input.len()) {
         if chain.process(input, mut output) != input.len() { return false }
     }
@@ -21,7 +21,7 @@ priv fn dynamics_fixture(size: u64) -> bool {
     let .Some(chain) = bruit.Chain.prepare(move stages) else { return false }
     let input = Vec.filled(size, bruit.Frame { left: 0.5, right: 0.0 })
     let output = Vec.filled(size, bruit.Frame.zero())
-    run_dynamics(mut chain, input, mut output)
+    run_effect_chain(mut chain, input, mut output)
 }
 
 pub fn dynamics() -> u8 {

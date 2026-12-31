@@ -1,0 +1,84 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn shape(mut s: Waveshaper, input: [Frame], mut output: [Frame]) -> u64 {
+    s.process(input, mut output)
+}
+
+priv fn at_frequency(frames: [Frame], hz: f64) -> f64 {
+    let real = 0.0
+    let imag = 0.0
+    for i in 128..frames.len() {
+        let angle = std.f64.TAU * hz * i.to_f64() / 48000.0
+        real += frames[i].left * std.f64.cos(angle)
+        imag -= frames[i].left * std.f64.sin(angle)
+    }
+    std.f64.sqrt(real * real + imag * imag) * 2.0 / (frames.len() - 128).to_f64()
+}
+
+test "oversampled nonlinear curves reduce alias from a clipped high tone" {
+    let .Some(shaper) = Waveshaper.prepare(48000, .Hard, 0.5) else {
+        assert false
+        return
+    }
+    assert evaluate_curve(.Hard, -2.0) == -1.0
+    assert evaluate_curve(.Soft, 0.5) > 0.0 && evaluate_curve(.Soft, 0.5) < 0.5
+    assert evaluate_curve(.Cubic, 0.5) == 0.6875
+    assert (evaluate_curve(.Arctangent, 1.0) - 0.5).abs() < 1.0e-12
+    let n = 3200u64
+    let input = Vec.filled(n, Frame.zero())
+    let direct = Vec.filled(n, Frame.zero())
+    let output = Vec.filled(n, Frame.zero())
+    for i in 0..n {
+        let x = std.f64.sin(std.f64.TAU * 10000.0 * i.to_f64() / 48000.0)
+        input[i].left = x
+        direct[i].left = 0.5 * evaluate_curve(.Hard, x / 0.5)
+    }
+    assert shape(mut shaper, input, mut output) == n
+    assert at_frequency(output, 18000.0) < 0.35 * at_frequency(direct, 18000.0)
+    shaper.reset()
+    for size in [128u64, 256u64] {
+        let small_input = Vec.filled(size, Frame.zero())
+        let small_out = Vec.filled(size, Frame.zero())
+        assert shape(mut shaper, small_input, mut small_out) == size
+        assert small_out[0].left == 0.0
+    }
+    assert shaper.latency_frames() == 24
+    assert shaper.tail() is .Finite(48)
+}
+
+test "the reducer holds its quantized frame and the ladder passes its intended band" {
+    let .Some(reducer) = Reducer.prepare(3, 3) else {
+        assert false
+        return
+    }
+    let input = [
+        Frame { left: 0.37, right: -0.37 },
+        Frame.zero(), Frame.zero(),
+        Frame { left: 1.0, right: -1.0 },
+    ]
+    let out = Vec.filled(4, Frame.zero())
+    assert reducer.process(input, mut out) == 4
+    for i in 0..3 { assert out[i].left == 0.25 && out[i].right == -0.25 }
+    assert out[3].left == 0.75 && out[3].right == -1.0
+    let tone = Vec.filled(3200, Frame.zero())
+    let filtered = Vec.filled(3200, Frame.zero())
+    for i in 0..tone.len() {
+        let theta = std.f64.TAU * i.to_f64() / 48000.0
+        tone[i].left = 0.25 * (std.f64.sin(theta * 500.0) + std.f64.sin(theta * 4000.0) + std.f64.sin(theta * 16000.0))
+    }
+    for response in [LadderResponse.LowPass, LadderResponse.BandPass, LadderResponse.HighPass] {
+        let .Some(ladder) = Ladder.prepare(48000, 4000.0, 1.5, response) else {
+            assert false
+            return
+        }
+        assert ladder.process(tone, mut filtered) == tone.len()
+        let low = at_frequency(filtered, 500.0)
+        let mid = at_frequency(filtered, 4000.0)
+        let high = at_frequency(filtered, 16000.0)
+        if response is .LowPass { assert low > 4.0 * high }
+        if response is .BandPass { assert mid > 2.0 * low && mid > 2.0 * high }
+        if response is .HighPass { assert high > 4.0 * low }
+        assert filtered[200].right == 0.0
+    }
+}

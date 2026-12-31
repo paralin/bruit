@@ -1,0 +1,201 @@
+namespace bruit
+
+@derive(Copy)
+pub enum Curve { Hard, Soft, Cubic, Arctangent }
+
+pub struct Waveshaper {
+    curve: Curve,
+    level: f64,
+    up: Vec<Frame>,
+    down: Vec<Frame>,
+    up_weights: Vec<f64>,
+    down_weights: Vec<f64>,
+    up_next: u64,
+    down_next: u64,
+}
+
+priv const SHAPE_RADIUS: u64 = 16
+priv const SHAPE_WIDTH: u64 = 2 * SHAPE_RADIUS
+
+/// Prepare a stereo waveshaper with 2x band-limited interpolation and
+/// anti-alias filtering before decimation. Both FIRs use the shared
+/// Blackman-windowed sinc design.
+pub fn Waveshaper.prepare(rate: u32, curve: Curve, level: f64) -> Option<Waveshaper> {
+    if rate == 0 || !std.f64.is_finite(level) || level <= 0.0 { return .None }
+    let up_weights = Vec.filled(2 * SHAPE_WIDTH, 0.0f64)
+    let down_weights = Vec.filled(SHAPE_WIDTH, 0.0f64)
+    make_kernel(mut up_weights, 1, 2, SHAPE_RADIUS, 1.0)
+    make_kernel(mut down_weights, 0, 1, SHAPE_RADIUS, 0.47)
+    .Some(Waveshaper {
+        curve: curve, level: level, up: Vec.filled(SHAPE_WIDTH, Frame.zero()),
+        down: Vec.filled(SHAPE_WIDTH, Frame.zero()), up_weights: move up_weights,
+        down_weights: move down_weights, up_next: 0, down_next: 0,
+    })
+}
+
+/// Evaluate the static curve, before interpolation and decimation.
+pub fn evaluate_curve(curve: Curve, normalized: f64) -> f64 {
+    match curve {
+        .Hard => std.num.min(1.0, std.num.max(-1.0, normalized)),
+        .Soft => std.f64.tanh(normalized),
+        .Cubic => {
+            let x = std.num.min(1.0, std.num.max(-1.0, normalized))
+            x * (1.5 - 0.5 * x * x)
+        }
+        .Arctangent => (2.0 / std.f64.PI) * std.f64.atan(normalized),
+    }
+}
+
+priv fn fir_frame(history: [Frame], weights: [f64], offset: u64, next: u64) -> Frame {
+    let result = Frame.zero()
+    let at = next
+    for i in 0..history.len() {
+        let x = history[at]
+        let gain = weights[offset + i]
+        result.left += x.left * gain
+        result.right += x.right * gain
+        at += 1
+        if at == history.len() { at = 0 }
+    }
+    result
+}
+
+priv fn shape_frame(x: Frame, curve: Curve, level: f64) -> Frame {
+    Frame { left: level * evaluate_curve(curve, x.left / level),
+        right: level * evaluate_curve(curve, x.right / level) }
+}
+
+priv fn waveshaper_step(mut w: Waveshaper, x: Frame) -> Frame {
+    w.up[w.up_next] = x
+    w.up_next = (w.up_next + 1) % SHAPE_WIDTH
+    let integer = w.up[(w.up_next + SHAPE_RADIUS - 1) % SHAPE_WIDTH]
+    let half = fir_frame(w.up, w.up_weights, SHAPE_WIDTH, w.up_next)
+    w.down[w.down_next] = shape_frame(integer, w.curve, w.level)
+    w.down_next = (w.down_next + 1) % SHAPE_WIDTH
+    let output = fir_frame(w.down, w.down_weights, 0, w.down_next)
+    w.down[w.down_next] = shape_frame(half, w.curve, w.level)
+    w.down_next = (w.down_next + 1) % SHAPE_WIDTH
+    output
+}
+
+pub fn Waveshaper.latency_frames(w: Waveshaper) -> u64 { SHAPE_RADIUS + SHAPE_RADIUS / 2 }
+pub fn Waveshaper.tail(w: Waveshaper) -> Tail { .Finite(3 * SHAPE_RADIUS) }
+
+pub fn Waveshaper.process(mut w: Waveshaper, input: [Frame], mut output: [Frame]) -> u64 {
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = waveshaper_step(mut w, input[i]) }
+    n
+}
+
+pub fn Waveshaper.reset(mut w: Waveshaper) {
+    for i in 0..SHAPE_WIDTH {
+        w.up[i] = Frame.zero()
+        w.down[i] = Frame.zero()
+    }
+    w.up_next = 0
+    w.down_next = 0
+}
+
+@derive(Copy)
+pub struct Reducer {
+    levels: f64,
+    hold: u32,
+    remaining: u32,
+    value: Frame,
+}
+
+/// Quantize normalized samples to signed PCM levels and hold each new value.
+/// Bits=0 disables quantization. A hold of one frame updates every sample.
+pub fn Reducer.prepare(bits: u32, hold_frames: u32) -> Option<Reducer> {
+    if bits > 32 || hold_frames == 0 { return .None }
+    let levels = if bits == 0 { 0.0 } else { (1u64 << (bits - 1)).to_f64() }
+    .Some(Reducer { levels: levels, hold: hold_frames, remaining: 0, value: Frame.zero() })
+}
+
+priv fn quantize(x: f64, levels: f64) -> f64 {
+    if levels == 0.0 { return x }
+    std.num.min(levels - 1.0, std.num.max(-levels, std.f64.round(x * levels))) / levels
+}
+
+priv fn reducer_step(mut reducer: Reducer, input: Frame) -> Frame {
+    if reducer.remaining == 0 {
+        reducer.value = Frame { left: quantize(input.left, reducer.levels), right: quantize(input.right, reducer.levels) }
+        reducer.remaining = reducer.hold
+    }
+    reducer.remaining -= 1
+    reducer.value
+}
+
+pub fn Reducer.process(mut r: Reducer, input: [Frame], mut output: [Frame]) -> u64 {
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = reducer_step(mut r, input[i]) }
+    n
+}
+
+pub fn Reducer.reset(mut r: Reducer) {
+    r.remaining = 0
+    r.value = Frame.zero()
+}
+
+pub fn Reducer.latency_frames(r: Reducer) -> u64 { 0 }
+
+pub fn Reducer.tail(r: Reducer) -> Tail { .Finite(r.hold.to_u64() - 1) }
+
+@derive(Copy)
+pub enum LadderResponse { LowPass, BandPass, HighPass }
+
+pub struct Ladder {
+    g: f64,
+    resonance: f64,
+    response: LadderResponse,
+    left: [f64; 4],
+    right: [f64; 4],
+}
+
+/// Four-pole topology-preserving ladder from Vadim Zavalishin, The Art
+/// of VA Filter Design, "Ladder Filter". The linear ladder solves its
+/// instantaneous feedback directly. Resonance is bounded below oscillation.
+pub fn Ladder.prepare(rate: u32, cutoff: f64, resonance: f64, response: LadderResponse) -> Option<Ladder> {
+    if !valid_cutoff(rate, cutoff) || !(resonance >= 0.0 && resonance < 4.0) { return .None }
+    let warped = std.f64.tan(std.f64.PI * cutoff / rate.to_f64())
+    .Some(Ladder { g: warped / (1.0 + warped), resonance: resonance, response: response,
+        left: [0.0, 0.0, 0.0, 0.0], right: [0.0, 0.0, 0.0, 0.0] })
+}
+
+priv fn ladder_channel(mut history: [f64; 4], x: f64, g: f64, feedback: f64, response: LadderResponse) -> f64 {
+    let g2 = g * g
+    let memory = (1.0 - g) * (((history[0] * g + history[1]) * g + history[2]) * g + history[3])
+    let drive = (x - feedback * memory) / (1.0 + feedback * g2 * g2)
+    let signal = drive
+    let taps: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let value = g * (signal - history[i]) + history[i]
+        history[i] = suppress_denormal(2.0 * value - history[i])
+        signal = value
+        taps[i] = value
+    }
+    match response {
+        .LowPass => taps[3],
+        .BandPass => 4.0 * (taps[1] - 2.0 * taps[2] + taps[3]),
+        .HighPass => drive - 4.0 * taps[0] + 6.0 * taps[1] - 4.0 * taps[2] + taps[3],
+    }
+}
+
+priv fn ladder_step(mut l: Ladder, x: Frame) -> Frame {
+    Frame { left: ladder_channel(mut l.left, x.left, l.g, l.resonance, l.response),
+        right: ladder_channel(mut l.right, x.right, l.g, l.resonance, l.response) }
+}
+
+pub fn Ladder.process(mut l: Ladder, input: [Frame], mut output: [Frame]) -> u64 {
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = ladder_step(mut l, input[i]) }
+    n
+}
+
+pub fn Ladder.reset(mut l: Ladder) {
+    l.left = [0.0, 0.0, 0.0, 0.0]
+    l.right = [0.0, 0.0, 0.0, 0.0]
+}
+
+pub fn Ladder.latency_frames(l: Ladder) -> u64 { 0 }
+pub fn Ladder.tail(l: Ladder) -> Tail { .Infinite }
