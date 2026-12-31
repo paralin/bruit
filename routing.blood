@@ -22,6 +22,8 @@ pub enum Processor {
     Gain(Gain),
     Filter(Filter),
     Limiter(Limiter),
+    Compressor(Compressor),
+    Gate(Gate),
 }
 
 priv fn processor_step(mut stage: Processor, x: Frame) -> Frame {
@@ -40,6 +42,16 @@ priv fn processor_step(mut stage: Processor, x: Frame) -> Frame {
             stage = .Limiter(move l)
             y
         }
+        .Compressor(c) => {
+            let y = compressor_step(mut c, x, x)
+            stage = .Compressor(c)
+            y
+        }
+        .Gate(g) => {
+            let y = gate_step(mut g, x)
+            stage = .Gate(g)
+            y
+        }
     }
 }
 
@@ -54,6 +66,14 @@ priv fn processor_reset(mut stage: Processor) {
             l.reset()
             stage = .Limiter(move l)
         }
+        .Compressor(c) => {
+            c.reset()
+            stage = .Compressor(c)
+        }
+        .Gate(g) => {
+            g.reset()
+            stage = .Gate(g)
+        }
     }
 }
 
@@ -62,6 +82,7 @@ priv fn processor_timing(stage: Processor) -> (u64, Tail) {
         .Gain(_) => (0, .Finite(0)),
         .Filter(f) => (f.latency_frames(), f.tail()),
         .Limiter(l) => (l.latency_frames(), l.tail()),
+        .Compressor(_) | .Gate(_) => (0, .Finite(0)),
     }
 }
 

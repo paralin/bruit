@@ -1,0 +1,137 @@
+namespace bruit
+
+@derive(Copy)
+pub struct CompressorConfig {
+    pub threshold_db: f64,
+    pub ratio: f64,
+    pub knee_db: f64,
+    pub attack_seconds: f64,
+    pub release_seconds: f64,
+}
+
+@derive(Copy)
+pub struct GateConfig {
+    pub threshold_db: f64,
+    pub range_db: f64,
+    pub attack_seconds: f64,
+    pub hold_frames: u64,
+    pub release_seconds: f64,
+}
+
+@derive(Copy)
+pub struct Compressor {
+    threshold: f64,
+    slope: f64,
+    half_knee: f64,
+    attack: f64,
+    release: f64,
+    gain_db: f64,
+}
+
+@derive(Copy)
+pub struct Gate {
+    threshold: f64,
+    floor: f64,
+    attack: f64,
+    release: f64,
+    hold: u64,
+    remaining: u64,
+    gain: f64,
+}
+
+priv fn amplitude(db: f64) -> f64 { std.f64.pow(10.0, db / 20.0) }
+
+priv fn valid_time(t: f64) -> bool { std.f64.is_finite(t) && t >= 0.0 }
+
+priv fn envelope_coefficient(rate: u32, seconds: f64) -> f64 {
+    if seconds == 0.0 { 0.0 } else { std.f64.exp(-1.0 / (rate.to_f64() * seconds)) }
+}
+
+priv fn envelope(current: f64, target: f64, memory: f64) -> f64 {
+    suppress_denormal(target + memory * (current - target))
+}
+
+pub fn Compressor.prepare(rate: u32, config: CompressorConfig) -> Option<Compressor> {
+    if rate == 0 || !std.f64.is_finite(config.threshold_db)
+        || !std.f64.is_finite(config.ratio) || config.ratio < 1.0
+        || !std.f64.is_finite(config.knee_db) || config.knee_db < 0.0
+        || !valid_time(config.attack_seconds) || !valid_time(config.release_seconds) {
+        return .None
+    }
+    .Some(Compressor {
+        threshold: config.threshold_db, slope: 1.0 / config.ratio - 1.0, half_knee: config.knee_db * 0.5,
+        attack: envelope_coefficient(rate, config.attack_seconds),
+        release: envelope_coefficient(rate, config.release_seconds), gain_db: 0.0,
+    })
+}
+
+pub fn Gate.prepare(rate: u32, config: GateConfig) -> Option<Gate> {
+    if rate == 0 || !std.f64.is_finite(config.threshold_db)
+        || !std.f64.is_finite(config.range_db) || config.range_db > 0.0
+        || !valid_time(config.attack_seconds) || !valid_time(config.release_seconds) {
+        return .None
+    }
+    let threshold = amplitude(config.threshold_db)
+    if threshold <= 0.0 || !std.f64.is_finite(threshold) { return .None }
+    let floor = amplitude(config.range_db)
+    .Some(Gate {
+        threshold: threshold, floor: floor, attack: envelope_coefficient(rate, config.attack_seconds),
+        release: envelope_coefficient(rate, config.release_seconds), hold: config.hold_frames,
+        remaining: 0, gain: floor,
+    })
+}
+
+// Static dB curve and first-order gain smoothing follow Giannoulis, Massberg,
+// and Reiss, "Digital Dynamic Range Compressor Design—A Tutorial and Analysis" (2012).
+priv fn compressor_step(mut c: Compressor, x: Frame, key: Frame) -> Frame {
+    let peak = std.num.max(key.left.abs(), key.right.abs())
+    let distance = if peak > 0.0 { 20.0 * std.f64.log10(peak) - c.threshold } else { -std.f64.INFINITY }
+    let target = if c.slope == 0.0 || distance <= -c.half_knee { 0.0 }
+        else if distance >= c.half_knee { c.slope * distance }
+        else {
+            let within = distance + c.half_knee
+            c.slope * within * (within / c.half_knee) * 0.25
+        }
+    c.gain_db = envelope(c.gain_db, target, if target < c.gain_db { c.attack } else { c.release })
+    let factor = amplitude(c.gain_db)
+    Frame { left: x.left * factor, right: x.right * factor }
+}
+
+priv fn gate_step(mut g: Gate, x: Frame) -> Frame {
+    let peak = std.num.max(x.left.abs(), x.right.abs())
+    let opened = peak >= g.threshold || g.remaining > 0
+    if peak >= g.threshold { g.remaining = g.hold }
+    else if g.remaining > 0 { g.remaining -= 1 }
+    let target = if opened { 1.0 } else { g.floor }
+    g.gain = envelope(g.gain, target, if opened { g.attack } else { g.release })
+    Frame { left: x.left * g.gain, right: x.right * g.gain }
+}
+
+pub fn Compressor.process(mut c: Compressor, input: [Frame], mut output: [Frame]) -> u64 {
+    c.process_sidechain(input, input, mut output)
+}
+
+/// A separate linked stereo key sets gain while the program supplies the output.
+pub fn Compressor.process_sidechain(mut c: Compressor, input: [Frame], key: [Frame], mut output: [Frame]) -> u64 {
+    let n = std.num.min(input.len(), std.num.min(key.len(), output.len()))
+    for i in 0..n { output[i] = compressor_step(mut c, input[i], key[i]) }
+    n
+}
+
+pub fn Gate.process(mut g: Gate, input: [Frame], mut output: [Frame]) -> u64 {
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = gate_step(mut g, input[i]) }
+    n
+}
+
+pub fn Compressor.reset(mut c: Compressor) { c.gain_db = 0.0 }
+
+pub fn Gate.reset(mut g: Gate) {
+    g.gain = g.floor
+    g.remaining = 0
+}
+
+pub fn Compressor.latency_frames(c: Compressor) -> u64 { 0 }
+pub fn Compressor.tail(c: Compressor) -> Tail { .Finite(0) }
+pub fn Gate.latency_frames(g: Gate) -> u64 { 0 }
+pub fn Gate.tail(g: Gate) -> Tail { .Finite(0) }

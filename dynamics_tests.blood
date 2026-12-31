@@ -1,0 +1,76 @@
+namespace bruit
+
+priv fn config() -> CompressorConfig {
+    CompressorConfig { threshold_db: -12.0, ratio: 4.0, knee_db: 8.0, attack_seconds: 0.0, release_seconds: 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_dynamics(mut c: Compressor, mut g: Gate, input: [Frame], key: [Frame], mut output: [Frame]) -> u64 {
+    let n = c.process_sidechain(input, key, mut output)
+    for i in 0..n { output[i] = gate_step(mut g, output[i]) }
+    n
+}
+
+test "compressor soft knee and sidechain use the reference dB curve" {
+    let .Some(c) = Compressor.prepare(48000, config()) else {
+        assert false
+        return
+    }
+    let out = [Frame.zero()]
+    let program = [Frame { left: 0.125, right: -0.25 }]
+    for db in [-20.0f64, -16.0, -12.0, -8.0, 0.0] {
+        let key = [Frame { left: 0.0, right: amplitude(db) }]
+        let distance = db + 12.0
+        let want = if distance < -4.0 { 0.0 }
+            else if distance > 4.0 { -0.75 * distance }
+            else { -0.75 * (distance + 4.0) * (distance + 4.0) / 16.0 }
+        assert c.process_sidechain(program, key, mut out) == 1
+        assert (out[0].left - program[0].left * amplitude(want)).abs() < 1.0e-12
+        assert (out[0].right - program[0].right * amplitude(want)).abs() < 1.0e-12
+    }
+}
+
+test "attack, release and gate hold follow frames independently of block length" {
+    let .Some(c) = Compressor.prepare(1000, CompressorConfig {
+        threshold_db: -12.0, ratio: 4.0, knee_db: 0.0, attack_seconds: 0.010, release_seconds: 0.020,
+    }) else {
+        assert false
+        return
+    }
+    let gate_cfg = GateConfig {
+        threshold_db: -18.0, range_db: -20.0, attack_seconds: 0.0, hold_frames: 2, release_seconds: 0.0,
+    }
+    let .Some(g) = Gate.prepare(1000, gate_cfg) else {
+        assert false
+        return
+    }
+    let loud = Frame { left: 1.0, right: -1.0 }
+    let quiet = Frame { left: 0.01, right: -0.01 }
+    let opened = gate_step(mut g, loud)
+    assert opened.left == 1.0
+    assert gate_step(mut g, quiet).left == quiet.left
+    assert gate_step(mut g, quiet).left == quiet.left
+    assert (gate_step(mut g, quiet).left - 0.001).abs() < 1.0e-12
+    let attacked = compressor_step(mut c, loud, loud)
+    let expected_attack = -9.0 * (1.0 - std.f64.exp(-0.1))
+    assert (20.0 * std.f64.log10(attacked.left) - expected_attack).abs() < 1.0e-12
+    let released = compressor_step(mut c, loud, quiet)
+    assert (20.0 * std.f64.log10(released.left) - expected_attack * std.f64.exp(-0.05)).abs() < 1.0e-12
+    c.reset()
+    g.reset()
+    let all = Vec.filled(256, Frame.zero())
+    let input = Vec.filled(256, loud)
+    let key = Vec.filled(256, quiet)
+    for i in 33..150 { key[i] = loud }
+    assert run_dynamics(mut c, mut g, input, key, mut all) == 256
+    c.reset()
+    g.reset()
+    let half = Vec.filled(128, Frame.zero())
+    let half_input = Vec.filled(128, loud)
+    let half_key = Vec.filled(128, Frame.zero())
+    for block in 0..2 {
+        for i in 0..128 { half_key[i] = key[block * 128 + i] }
+        assert run_dynamics(mut c, mut g, half_input, half_key, mut half) == 128
+        for i in 0..128 { assert half[i].left.to_bits() == all[block * 128 + i].left.to_bits() }
+    }
+}

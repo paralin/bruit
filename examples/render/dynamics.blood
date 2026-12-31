@@ -1,0 +1,29 @@
+namespace render
+
+@budget(max_heap_allocs: 0)
+priv fn run_dynamics(mut chain: bruit.Chain, input: [bruit.Frame], mut output: [bruit.Frame]) -> bool {
+    for i in 0..(2880000 / input.len()) {
+        if chain.process(input, mut output) != input.len() { return false }
+    }
+    output[0].left.abs() > 0.0 && output[0].right == 0.0
+}
+
+priv fn dynamics_fixture(size: u64) -> bool {
+    let .Some(compressor) = bruit.Compressor.prepare(48000, bruit.CompressorConfig {
+        threshold_db: -12.0, ratio: 4.0, knee_db: 6.0, attack_seconds: 0.002, release_seconds: 0.020,
+    }) else { return false }
+    let .Some(gate) = bruit.Gate.prepare(48000, bruit.GateConfig {
+        threshold_db: -18.0, range_db: -40.0, attack_seconds: 0.002, hold_frames: 256, release_seconds: 0.010,
+    }) else { return false }
+    let stages = Vec.new<bruit.Processor>()
+    stages.push(bruit.Processor.Compressor(compressor))
+    stages.push(bruit.Processor.Gate(gate))
+    let .Some(chain) = bruit.Chain.prepare(move stages) else { return false }
+    let input = Vec.filled(size, bruit.Frame { left: 0.5, right: 0.0 })
+    let output = Vec.filled(size, bruit.Frame.zero())
+    run_dynamics(mut chain, input, mut output)
+}
+
+pub fn dynamics() -> u8 {
+    if dynamics_fixture(128) && dynamics_fixture(256) { 0 } else { 1 }
+}
