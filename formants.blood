@@ -1,0 +1,87 @@
+namespace bruit
+
+priv const ENVELOPE_PASSES: u64 = 16
+priv const POOL: u64 = 4
+
+// Keeps the slow part of a log spectrum: the throat and mouth resonances
+// without the harmonics. Repeated smoothing that never falls under the measured
+// peaks follows Röbel and Rodet, "Efficient Spectral Envelope Estimation and its
+// Application to Pitch Shifting and Envelope Preservation" (2005). As they
+// advise, it keeps detail up to half the period of the voice, which shows as the
+// cepstrum's greatest peak between 70 and 500 Hz.
+//
+// Only peaks shape the envelope, so the smoothing works on the greatest level
+// around every fourth bin. That needs transforms a quarter of the size, which
+// still hold half of the longest period.
+priv struct Formants {
+    whole: RealFft,
+    pooled: RealFft,
+    shortest: u64,
+    longest: u64,
+    spectrum: Vec<Bin>,
+    cepstrum: Vec<f64>,
+    levels: Vec<f64>,
+    envelope: Vec<f64>,
+    bins: Vec<Bin>,
+    smooth: Vec<f64>,
+}
+
+priv fn formants(size: u32, rate: u32) -> Option<Formants> {
+    let .Some(whole) = RealFft.prepare(size) else { return .None }
+    let .Some(pooled) = RealFft.prepare(size / POOL.to_u32()) else { return .None }
+    let zero = Bin { re: 0.0, im: 0.0 }
+    let bins = whole.bins()
+    let points = pooled.bins()
+    .Some(Formants {
+        whole: move whole, pooled: move pooled, shortest: rate.to_u64() / 500, longest: rate.to_u64() / 70,
+        spectrum: Vec.filled(bins, zero), cepstrum: Vec.filled(size.to_u64(), 0.0f64),
+        levels: Vec.filled(points, 0.0f64), envelope: Vec.filled(points, 0.0f64), bins: Vec.filled(points, zero),
+        smooth: Vec.filled(size.to_u64() / POOL, 0.0f64),
+    })
+}
+
+// Measure one spectrum. The floor keeps silence between harmonics from
+// dominating the logarithm.
+priv fn measure_formants(mut f: Formants, power: Vec<f64>) {
+    let most = 1.0e-30
+    for k in 0..power.len() { most = std.num.max(most, power[k]) }
+    for k in 0..power.len() {
+        f.spectrum[k] = Bin { re: 0.5 * std.f64.ln(std.num.max(power[k], most * 1.0e-9)), im: 0.0 }
+    }
+    let _ = f.whole.inverse(f.spectrum, mut f.cepstrum)
+    let period = f.shortest
+    for i in f.shortest..(f.longest + 1) { if f.cepstrum[i] > f.cepstrum[period] { period = i } }
+
+    for j in 0..f.levels.len() {
+        let center = j * POOL
+        let level = f.spectrum[center].re
+        for k in (center - std.num.min(center, POOL / 2))..std.num.min(power.len(), center + POOL / 2 + 1) {
+            level = std.num.max(level, f.spectrum[k].re)
+        }
+        f.levels[j] = level
+        f.envelope[j] = level
+    }
+    let n = f.smooth.len()
+    let keep = period / 2
+    for pass in 0..ENVELOPE_PASSES {
+        for j in 0..f.levels.len() { f.bins[j] = Bin { re: std.num.max(f.levels[j], f.envelope[j]), im: 0.0 } }
+        let _ = f.pooled.inverse(f.bins, mut f.smooth)
+        for i in (keep + 1)..(n - keep) { f.smooth[i] = 0.0 }
+        let _ = f.pooled.forward(f.smooth, mut f.bins)
+        for j in 0..f.levels.len() { f.envelope[j] = f.bins[j].re }
+    }
+}
+
+// The envelope between two pooled points.
+priv fn Formants.level(f: Formants, bin: f64) -> f64 {
+    let place = bin / POOL.to_f64()
+    let i = std.num.min(place.to_u64(), f.envelope.len() - 2)
+    f.envelope[i] + (place - i.to_f64()) * (f.envelope[i + 1] - f.envelope[i])
+}
+
+// Gain that leaves the envelope in place after a reader raises pitch by a ratio.
+priv fn formant_gain(f: Formants, k: u64, pitch: f64) -> f64 {
+    let place = k.to_f64() * pitch
+    if place >= (f.spectrum.len() - 1).to_f64() { return 1.0 }
+    std.f64.exp(std.num.max(-4.0, std.num.min(4.0, f.level(place) - f.level(k.to_f64()))))
+}

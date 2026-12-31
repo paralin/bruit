@@ -4,14 +4,14 @@
   <h3>Real-time audio DSP in pure Blood</h3>
 
   <p>
-    Filter, limit, analyze, and resample stereo audio with zero render-path allocations.
+    Filter, limit, place, stretch, and pitch-shift stereo audio with zero render-path allocations.
   </p>
 </div>
 
 --------
 
 > **bruit extends [Blood]'s built-in `audio` package** with double-precision filters, look-ahead
-> limiting, reusable spectral transforms, streaming rate conversion, and planned sound card I/O.
+> limiting, studio effects, binaural placement, stereo time-stretch, and sound card I/O.
 > See [FEATURES.md](FEATURES.md) for the roadmap and design rules.
 
 **bruit** is an MIT-licensed audio DSP library written in Blood. A *bruit* is the sound a doctor
@@ -38,13 +38,24 @@ Features:
   suppression.
 - **Arbitrary-order Butterworth filters.** Bilinear-prewarped low-pass, high-pass, and band-pass
   cascades of any positive order, plus offline forward-backward `zero_phase` filtering.
-- **Sample-peak look-ahead limiter.** Stereo-linked peak limiting over a sliding look-ahead window
-  with a configurable ceiling, exponential release, and exact `drain` flushing.
+- **Look-ahead limiter.** Stereo-linked limiting over a sliding look-ahead window with a
+  configurable ceiling, exponential release, and exact `drain` flushing. `prepare_true_peak` also
+  catches peaks between samples.
+- **Prepared composition.** `Chain` runs effects in series, and `Mix` runs chains in parallel and
+  lines up their latencies. `Timeline` and `Slew` place and smooth control changes on exact samples.
+- **Studio effects.** Compressor with sidechain, gate, oversampled waveshaper, bit and rate
+  reduction, ladder filter, delay, chorus, flanger, phaser, reverb with freeze, and convolution.
+- **Binaural placement.** `Binaural` puts a mono source at a point around a spherical head, with
+  early reflections from a box-shaped room.
+- **Time-stretch and pitch-shift.** `Stretcher` changes tempo and pitch separately along curves,
+  keeps drum attacks and stereo cues, and can hold a voice's formants in place.
+- **Spectral blocks.** `SpectralStream` hands you one stereo spectrum at a time and rebuilds the
+  stream with overlap-add.
 - **Reusable double-precision real FFT.** Radix-2 Cooley-Tukey forward and inverse real transforms
   with precomputed bit-reversal order, twiddle factors, and internal scratch.
 - **Streaming stereo resampler.** Blackman-windowed sinc conversion between any two positive
-  integer sample rates, with `Standard` (64-tap) and `High` (192-tap) quality modes and exact
-  rational phase tables for common ratios.
+  integer sample rates, with `Standard` (64-tap) and `High` (192-tap) quality modes, exact
+  rational phase tables for common ratios, and interpolated tables for the rest.
 - **Explicit latency and tail.** Processors report delay in frames (`latency_frames` or
   `latency_input_frames`) and `Tail` (`.Finite(n)` or `.Infinite`) so you can align parallel paths
   and flush streams cleanly.
@@ -268,7 +279,7 @@ resampler.reset()
   uses 192 taps (`latency_input_frames() == 96`). When source and target rates match, `Resampler`
   copies frames straight through with `0` latency and bit-identical samples.
 - Common rational rate pairs use exact polyphase tables (`target / gcd(source, target)` phases).
-  Longer phase periods use a bounded 1024-phase table.
+  Longer phase periods interpolate between the rows of a bounded 1024-phase table.
 - The resampler needs `latency_input_frames() + 1` input frames before it emits the first centered
   output frame, so initial `process` calls can consume input while writing `0` output frames.
 - `process(input, mut output)` returns `Counts { consumed, written }`. Pass a non-empty `output`
@@ -280,6 +291,44 @@ resampler.reset()
 - After you start draining, `process` returns `Counts { consumed: 0, written: 0 }` until you call
   `reset()`.
 
+### Time-stretch and pitch-shift
+
+`bruit.Stretcher` changes the duration and pitch of a stereo stream independently. A list of points
+sets both along the source:
+
+```blood
+let curve = [
+    bruit.StretchPoint { frame: 0, stretch: 1.0, pitch: 1.0 },
+    bruit.StretchPoint { frame: 480000, stretch: 1.03, pitch: 1.0 },
+]
+let .Some(stretcher) = bruit.Stretcher.prepare(48000, curve, false) else { return }
+
+let pos = 0u64
+while pos < input.len() {
+    let counts = stretcher.process(input[pos..], mut output)
+    pos += counts.consumed
+    // Consume output[0..counts.written]
+}
+while true {
+    let flushed = stretcher.drain(mut output)
+    if flushed == 0 { break }
+    // Consume output[0..flushed]
+}
+```
+
+- `stretch` multiplies duration and `pitch` multiplies frequency. Values between two points follow
+  a straight line over source frames and hold beyond the ends. Two points on one frame make a step.
+  Each ratio, and their product, must stay within `0.25` to `4.0`.
+- `process` and `drain` together emit the curve's total output length, rounded to the nearest
+  frame. The output is identical for any split into blocks.
+- `Stretcher` detects each hit and copies its attack without stretching it, then recovers its place
+  in the curve. It stretches hits within about 0.1 s of the last one like any other sound, which
+  softens very fast rolls.
+- Pass `true` as the third argument to hold the formants of a voice in place while its pitch moves.
+- Stretching changes how partials line up, which can raise peaks. Limit the result.
+- `latency_input_frames()` reports the source frames needed before the first output frame, about
+  0.18 s for a constant ratio near one. The stretcher does its work in bursts, one hop at a time.
+
 ## Processor contract
 
 Every processor validates its configuration up front and runs synchronously on caller-owned slices:
@@ -288,25 +337,30 @@ Every processor validates its configuration up front and runs synchronously on c
 | --- | --- | --- | --- | --- | --- | --- |
 | `Filter` | `Filter.low_pass`, `Filter.biquad`, `Filter.butterworth` | `process(in, mut out) -> u64`, `zero_phase(mut buf)` | none | `latency_frames() -> 0` | `tail() -> .Infinite` | `reset()` |
 | `Limiter` | `Limiter.prepare(rate, look_ahead, ceiling, release)` | `process(in, mut out) -> u64` | `drain(mut out) -> u64` | `latency_frames() -> look_ahead` | `tail() -> .Finite(look_ahead)` | `reset()` |
+| `Compressor`, `Gate` | `prepare(rate, config)` | `process(in, mut out) -> u64`, `Compressor.process_sidechain(in, key, mut out) -> u64` | none | `latency_frames() -> 0` | `tail() -> .Finite(0)` | `reset()` |
+| `Waveshaper` | `prepare(rate, curve, level)` | `process(in, mut out) -> u64` | none | `latency_frames()` | `tail()` | `reset()` |
+| `Reducer`, `Ladder` | `Reducer.prepare(bits, hold)`, `Ladder.prepare(rate, cutoff, resonance, response)` | `process(in, mut out) -> u64` | none | `latency_frames() -> 0` | `tail()` | `reset()` |
+| `Delay`, `Phaser` | `Delay.prepare`, `Delay.modulated`, `Phaser.prepare` | `process(in, mut out) -> u64` | none | `latency_frames() -> 0` | `tail()` | `reset()` |
+| `Reverb` | `Reverb.prepare(rate, config)` | `process(in, mut out) -> u64` | none | `latency_frames() -> 0` | `tail() -> .Infinite` | `reset()` |
+| `Convolver` | `Convolver.prepare(rate, impulse_rate, impulse, hop, mix)` | `process(in, mut out) -> u64` | `drain(mut out) -> u64` | `latency_frames() -> hop` | `tail()` | `reset()` |
+| `Binaural` | `Binaural.prepare(rate, config, position)` | `process(mono, mut out) -> u64` | none | `latency_frames()` | `tail()` | `reset()` |
+| `Chain`, `Mix` | `Chain.prepare(stages)`, `Mix.prepare(paths)` | `process(in, mut out) -> u64` | `drain(mut out) -> u64` | `latency_frames()` | `tail()` | `reset()` |
 | `RealFft` | `RealFft.prepare(size)` | `forward(in, mut out) -> bool`, `inverse(in, mut out) -> bool` | none | none | none | none needed |
 | `Resampler` | `Resampler.prepare(source, target, quality)` | `process(in, mut out) -> Counts` | `drain(mut out) -> u64` | `latency_input_frames() -> 0, 32, or 96` | drains to `ceil(in * target / source)` frames | `reset()` |
+| `Stretcher` | `Stretcher.prepare(rate, points, preserve_formants)` | `process(in, mut out) -> Counts` | `drain(mut out) -> u64` | `latency_input_frames()` | drains to the curve's length | `reset()` |
 
-`Filter` and `Limiter` expose `tail() -> Tail`. `Resampler` has no `tail()` method and instead
-drains to `ceil(input_frames * target / source)` total output frames. Check the `Option` returned
+`Resampler` and `Stretcher` have no `tail()` method, because each drains to a fixed total length. Check the `Option` returned
 by preparation before rendering, and call `reset()` on stateful processors before reusing them for
 an independent stream.
 
 ## Status
 
-bruit is in active development, and its public API may still change. Double-precision stereo biquad
-filters, arbitrary-order Butterworth cascades, offline `zero_phase` filtering, sample-peak
-look-ahead limiting, reusable double-precision real FFTs, streaming stereo resampling, and the
-capability-free `render` example work today.
+bruit is in active development, and its public API may still change. The features in the first three
+sections of [FEATURES.md](FEATURES.md) work today. Two limits apply to sound cards: playback has
+only had a short run on one Mac, and recording and unplugging have only been tested with a
+simulated device.
 
-Planned work in [FEATURES.md](FEATURES.md) includes prepared composition (`Chain`, latency-aligned
-`Mix`, gain and polarity, smoothed controls, and sample-exact events), overlap-add spectral
-processing, true-peak limiting, crash-safe WAV streaming, the separate `bruit.device` package for
-sound card playback and recording, studio effects, and stereo time-stretch and pitch-shift.
+More file formats, beat detection, and MIDI input wait for a program that needs them.
 
 ## Architecture
 
@@ -321,12 +375,21 @@ workspace:
 | `limiter.blood` | `Limiter`: stereo-linked sample-peak look-ahead limiting and `drain` |
 | `fft.blood` | `Bin` and `RealFft`: reusable radix-2 double-precision real transforms |
 | `resampler.blood` | `ResampleQuality`, `Counts`, and `Resampler`: streaming stereo windowed-sinc conversion |
+| `true_peak.blood`, `offline.blood` | inter-sample peak estimates and reflected zero-phase filtering |
+| `routing.blood`, `controls.blood` | `Gain`, `Chain`, `Mix`, `Timeline`, `Slew`, `SmoothedBiquad`, and `NoiseVoice` |
+| `dynamics.blood`, `shaping.blood` | `Compressor`, `Gate`, `Waveshaper`, `Reducer`, and `Ladder` |
+| `delay.blood`, `room.blood`, `convolution.blood` | `Delay`, `Phaser`, `Reverb`, and `Convolver` |
+| `spectral.blood` | `SpectralStream`: stereo overlap-add spectra |
+| `binaural.blood` | `Binaural`: a source around a spherical head in open space or a room |
+| `stretch.blood`, `time_map.blood`, `onset.blood`, `formants.blood` | `Stretcher`, its curves, hit detection, and formant envelope |
+| `wav/` | `bruit.wav`: WAV reading and writing that keeps every checkpointed frame after a crash |
+| `device/` | `bruit.device`: sound card playback and recording through PortAudio |
 | `*_tests.blood` | accuracy, block-partition, and `@budget(max_heap_allocs: 0)` tests beside each file |
-| `examples/render/` | capability-free (`caps: []`) consumer running 60-second fixtures across all four processors |
+| `examples/render/` | capability-free (`caps: []`) consumer with one timed render per group of processors |
 | `FEATURES.md` | roadmap, comparison with Blood's `audio` package, and DSP rules |
 
-Planned sound card playback and recording will live in a separate `bruit.device` package with a
-small C layer per operating system. A program that only processes or renders audio depends only on
+Sound card playback and recording live in the separate `bruit.device` package, which has a small C
+layer over PortAudio. A program that only processes or renders audio depends only on
 `bruit` and never has to allow C code or device capabilities.
 
 ## Performance and accuracy
@@ -359,12 +422,15 @@ Accuracy verified in the test suite:
   a maximum forward-inverse round-trip error of `2.22e-16` across tested sizes.
 - **Resampler.** At 48 kHz to 44.1 kHz in `.High` mode, steady-state gain error at 1 kHz is
   `-3.5e-9 dB` and rejection on a 23 kHz alias tone is `-91.80 dB`.
+- **Stretcher.** A 3% tempo change keeps six partials of a 41.2 Hz note within `0.22 dB` and `0.1`
+  cents, and copies the attack of an isolated drum hit to its exact frame. Under a loud bass note,
+  hits stay within `0.5 ms` and their rise can widen by about `2 ms`. Rendering runs about 28 times
+  faster than real time, or 13 times with formants held.
 
 ## Real-time model
 
-- **Prepare off the audio thread.** Constructors (`Filter.low_pass`, `Filter.biquad`,
-  `Filter.butterworth`, `Limiter.prepare`, `RealFft.prepare`, and `Resampler.prepare`) allocate
-  buffers and build lookup tables. Run them during setup, never inside an audio callback.
+- **Prepare off the audio thread.** Constructors allocate buffers and build lookup tables. Run them
+  during setup, never inside an audio callback.
 - **Zero render-path allocations, locks, or I/O.** `process`, `drain`, `forward`, `inverse`, and
   `reset` touch only the prepared struct and caller-owned slices, checked with
   `@budget(max_heap_allocs: 0)` and enforced package-wide by `caps: []`.
@@ -375,7 +441,7 @@ Accuracy verified in the test suite:
 - **Denormal and numerical guards.** `Filter` flushes subnormal delay states below
   `std.f64.MIN_POSITIVE` to `0.0` and rejects unstable poles during preparation. `Limiter` expects
   finite sample inputs.
-- **Pure Blood isolation.** `bruit` contains no C code and no external dependencies. Planned sound
+- **Pure Blood isolation.** `bruit` contains no C code and no external dependencies. Sound
   card I/O lives in `bruit.device`, so offline tools never inherit C or device capabilities.
 - **Clean-room MIT.** Each algorithm comes from published papers and standards cited beside the
   code, without reading, copying, or translating GPL or LGPL audio code.
@@ -406,6 +472,16 @@ bruit implements its DSP algorithms from published papers and standards:
   Series", *Mathematics of Computation*, 1965 (radix-2 FFT).
 - J. O. Smith, "Windowed Sinc Interpolation", *Physical Audio Signal Processing* (windowed-sinc
   resampling).
+- R. O. Duda and W. L. Martens, "Range Dependence of the Response of a Spherical Head Model",
+  *JASA*, 1998 (binaural placement).
+- J. B. Allen and D. A. Berkley, "Image Method for Efficiently Simulating Small-Room Acoustics",
+  *JASA*, 1979 (room reflections).
+- J. Laroche and M. Dolson, "Improved Phase Vocoder Time-Scale Modification of Audio", *IEEE
+  Transactions on Speech and Audio Processing*, 1999 (time-stretch).
+- A. Röbel and X. Rodet, "Efficient Spectral Envelope Estimation and its Application to Pitch
+  Shifting and Envelope Preservation", *DAFx*, 2005 (formant preservation).
+
+The reverb, convolution and dynamics cite their sources beside the code.
 
 ## License
 

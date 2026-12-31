@@ -1,0 +1,139 @@
+namespace bruit
+
+/// Stretch multiplies duration and pitch multiplies frequency at one source
+/// frame. Values between points follow a straight line over source frames, and
+/// hold beyond the first and last points. Two points on one frame make a step.
+@derive(Copy)
+pub struct StretchPoint {
+    pub frame: u64,
+    pub stretch: f64,
+    pub pitch: f64,
+}
+
+// Cumulative output time and grain time at each point. Grain time counts frames
+// of the stretched stream before the pitch reader, so it advances by
+// stretch * pitch per source frame.
+@derive(Copy)
+priv struct Knot {
+    source: f64,
+    output: f64,
+    grain: f64,
+    stretch: f64,
+    pitch: f64,
+}
+
+@derive(Copy)
+priv enum Axis { Source, Output, Grain }
+
+priv struct TimeMap {
+    knots: Vec<Knot>,
+}
+
+priv fn valid_ratio(x: f64) -> bool { x >= 0.25 && x <= 4.0 }
+
+priv fn time_map(points: [StretchPoint]) -> Option<TimeMap> {
+    if points.len() == 0 { return .None }
+    let knots = Vec.with_capacity<Knot>(points.len())
+    for i in 0..points.len() {
+        let p = points[i]
+        if !valid_ratio(p.stretch) || !valid_ratio(p.pitch) || !valid_ratio(p.stretch * p.pitch)
+            || (i != 0 && p.frame < points[i - 1].frame) { return .None }
+        let at = p.frame.to_f64()
+        if i == 0 {
+            knots.push(Knot { source: at, output: at * p.stretch, grain: at * p.stretch * p.pitch, stretch: p.stretch, pitch: p.pitch })
+        } else {
+            let last = knots[i - 1]
+            let span = at - last.source
+            let line = Line {
+                stretch: if span > 0.0 { (p.stretch - last.stretch) / span } else { 0.0 },
+                pitch: if span > 0.0 { (p.pitch - last.pitch) / span } else { 0.0 },
+            }
+            knots.push(Knot {
+                source: at, output: last.output + output_span(last, line, span),
+                grain: last.grain + grain_span(last, line, span), stretch: p.stretch, pitch: p.pitch,
+            })
+        }
+    }
+    .Some(TimeMap { knots: move knots })
+}
+
+@derive(Copy)
+priv struct Line {
+    stretch: f64,
+    pitch: f64,
+}
+
+priv fn output_span(k: Knot, line: Line, d: f64) -> f64 { d * (k.stretch + 0.5 * line.stretch * d) }
+
+priv fn grain_span(k: Knot, line: Line, d: f64) -> f64 {
+    d * (k.stretch * k.pitch + d * (0.5 * (k.stretch * line.pitch + k.pitch * line.stretch) + d * line.stretch * line.pitch / 3.0))
+}
+
+priv fn along(k: Knot, axis: Axis) -> f64 {
+    match axis { .Source => k.source, .Output => k.output, .Grain => k.grain }
+}
+
+// The last knot at or before a value, or None ahead of the first knot.
+priv fn TimeMap.piece(map: TimeMap, axis: Axis, value: f64) -> Option<u64> {
+    let low = 0u64
+    let high = map.knots.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if along(map.knots[middle], axis) <= value { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { .None } else { .Some(low - 1) }
+}
+
+priv fn TimeMap.line(map: TimeMap, i: u64) -> Line {
+    if i + 1 == map.knots.len() { return Line { stretch: 0.0, pitch: 0.0 } }
+    let a = map.knots[i]
+    let b = map.knots[i + 1]
+    let span = b.source - a.source
+    if span <= 0.0 { return Line { stretch: 0.0, pitch: 0.0 } }
+    Line { stretch: (b.stretch - a.stretch) / span, pitch: (b.pitch - a.pitch) / span }
+}
+
+priv fn output_at(map: TimeMap, source: f64) -> f64 {
+    let .Some(i) = map.piece(.Source, source) else { return source * map.knots[0].stretch }
+    let k = map.knots[i]
+    k.output + output_span(k, map.line(i), source - k.source)
+}
+
+priv fn grain_at(map: TimeMap, source: f64) -> f64 {
+    let .Some(i) = map.piece(.Source, source) else { return source * map.knots[0].stretch * map.knots[0].pitch }
+    let k = map.knots[i]
+    k.grain + grain_span(k, map.line(i), source - k.source)
+}
+
+priv fn pitch_at(map: TimeMap, source: f64) -> f64 {
+    let .Some(i) = map.piece(.Source, source) else { return map.knots[0].pitch }
+    let k = map.knots[i]
+    k.pitch + map.line(i).pitch * (source - k.source)
+}
+
+priv fn source_of_output(map: TimeMap, output: f64) -> f64 {
+    let .Some(i) = map.piece(.Output, output) else { return output / map.knots[0].stretch }
+    let k = map.knots[i]
+    let d = output - k.output
+    // The positive root in the form that stays exact as the slope vanishes.
+    k.source + 2.0 * d / (k.stretch + std.f64.sqrt(std.num.max(0.0, k.stretch * k.stretch + 2.0 * map.line(i).stretch * d)))
+}
+
+// Grain time is a cubic with a positive slope on each piece. Newton's method
+// from the straight-line guess settles within a few steps.
+priv fn source_of_grain(map: TimeMap, grain: f64) -> f64 {
+    let first = map.knots[0]
+    let .Some(i) = map.piece(.Grain, grain) else { return grain / (first.stretch * first.pitch) }
+    let k = map.knots[i]
+    let line = map.line(i)
+    let goal = grain - k.grain
+    let d = goal / (k.stretch * k.pitch)
+    if line.stretch == 0.0 && line.pitch == 0.0 { return k.source + d }
+    let span = map.knots[i + 1].source - k.source
+    d = std.num.min(d, span)
+    for step in 0..12 {
+        let slope = (k.stretch + line.stretch * d) * (k.pitch + line.pitch * d)
+        d = std.num.max(0.0, std.num.min(span, d - (grain_span(k, line, d) - goal) / slope))
+    }
+    k.source + d
+}

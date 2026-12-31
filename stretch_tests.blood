@@ -1,0 +1,204 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn stretch_block(mut s: Stretcher, input: [Frame], mut output: [Frame]) -> Counts { s.process(input, mut output) }
+
+@budget(max_heap_allocs: 0)
+priv fn stretch_end(mut s: Stretcher, mut output: [Frame]) -> u64 { s.drain(mut output) }
+
+// Render a whole signal in uneven input and output blocks, starting from reset.
+priv fn stretched(mut s: Stretcher, input: Vec<Frame>, first_block: u64) -> Vec<Frame> {
+    s.reset()
+    let output = Vec.filled(input.len() * 2 + 16, Frame.zero())
+    let used = 0u64
+    let made = 0u64
+    let block = first_block
+    while used < input.len() {
+        let stop = std.num.min(input.len(), used + block)
+        let room = output.items.slice_mut(made, std.num.min(output.len(), made + block + 7))
+        let counts = stretch_block(mut s, input.items.slice(used, stop), mut room)
+        used += counts.consumed
+        made += counts.written
+        block = block * 3 % 4099 + 1
+    }
+    while true {
+        let room = output.items.slice_mut(made, std.num.min(output.len(), made + 1000))
+        let n = stretch_end(mut s, mut room)
+        if n == 0 { break }
+        made += n
+    }
+    let result = Vec.filled(made, Frame.zero())
+    for i in 0..made { result[i] = output[i] }
+    move result
+}
+
+priv fn constant(stretch: f64, pitch: f64) -> Vec<StretchPoint> { [StretchPoint { frame: 0, stretch: stretch, pitch: pitch }] }
+
+// Hann-weighted amplitude of one frequency on the left channel.
+priv fn tone_level(x: Vec<Frame>, hz: f64, from: u64, to: u64) -> f64 {
+    let re = 0.0
+    let im = 0.0
+    let total = 0.0
+    for i in from..to {
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * (i - from).to_f64() / (to - from).to_f64())
+        let phase = std.f64.TAU * hz * i.to_f64() / 48000.0
+        re += w * x[i].left * std.f64.cos(phase)
+        im += w * x[i].left * std.f64.sin(phase)
+        total += w
+    }
+    2.0 * std.f64.sqrt(re * re + im * im) / total
+}
+
+priv fn bass_note(frames: u64) -> Vec<Frame> {
+    let x = Vec.filled(frames, Frame.zero())
+    for i in 0..frames {
+        for k in 1u64..7 {
+            x[i].left += 0.3 / k.to_f64() * std.f64.sin(std.f64.TAU * 41.2 * k.to_f64() * i.to_f64() / 48000.0)
+        }
+        x[i].right = 0.6 * x[i].left
+    }
+    move x
+}
+
+priv const HIT_SPACING: u64 = 12000
+
+// Noise bursts with an instant attack, panned left with the right 12 frames late.
+priv fn hits(frames: u64) -> Vec<Frame> {
+    let x = Vec.filled(frames, Frame.zero())
+    let noise = NoiseVoice.prepare(3, 1)
+    noise.set_gate(true)
+    for i in 6000..frames {
+        let since = ((i - 6000) % HIT_SPACING).to_f64()
+        x[i].left = 0.5 * std.f64.exp(-since / 900.0) * noise.sample()
+        if i >= 6012 { x[i].right = 0.5 * x[i - 12].left }
+    }
+    move x
+}
+
+test "a 3 percent tempo change keeps every bass partial and both channels" {
+    let x = bass_note(72000)
+    for ratio in [1.03f64, 0.97] {
+        let .Some(s) = Stretcher.prepare(48000, constant(ratio, 1.0), false) else {
+            assert false
+            return
+        }
+        let y = stretched(mut s, x, 512)
+        assert y.len() == std.f64.floor(72000.0 * ratio + 0.5).to_u64()
+        for k in 1u64..7 {
+            let level = tone_level(y, 41.2 * k.to_f64(), 16000, 56000)
+            assert (20.0 * std.f64.log10(level * k.to_f64() / 0.3)).abs() < 0.5
+        }
+        for i in 16000..56000 { assert (y[i].right - 0.6 * y[i].left).abs() < 1.0e-9 }
+    }
+}
+
+test "hits keep their attack, place and stereo timing, and leave no pre-echo" {
+    let x = hits(60000)
+    for ratio in [1.03f64, 0.97, 1.6] {
+        let .Some(s) = Stretcher.prepare(48000, constant(ratio, 1.0), false) else {
+            assert false
+            return
+        }
+        let y = stretched(mut s, x, 900)
+        for n in 0u64..4 {
+            let source = 6000 + n * HIT_SPACING
+            let place = std.f64.floor(source.to_f64() * ratio + 0.5).to_u64()
+            for i in 0u64..480 {
+                assert (y[place + i].left - x[source + i].left).abs() < 0.01
+                assert (y[place + i].right - x[source + i].right).abs() < 0.01
+            }
+            for i in 144u64..960 { assert y[place - i].left.abs() < 0.01 }
+        }
+    }
+}
+
+test "unity copies the source and blocks do not change a curve" {
+    let x = hits(36000)
+    let bass = bass_note(36000)
+    for i in 0..x.len() {
+        x[i].left += 0.5 * bass[i].left
+        x[i].right += 0.5 * bass[i].right
+    }
+    let .Some(same) = Stretcher.prepare(48000, constant(1.0, 1.0), true) else {
+        assert false
+        return
+    }
+    let y = stretched(mut same, x, 256)
+    assert y.len() == x.len()
+    for i in 0..x.len() { assert (y[i].left - x[i].left).abs() < 1.0e-7 && (y[i].right - x[i].right).abs() < 1.0e-7 }
+
+    let curve = [
+        StretchPoint { frame: 9000, stretch: 1.0, pitch: 1.0 }, StretchPoint { frame: 9000, stretch: 1.05, pitch: 1.0 },
+        StretchPoint { frame: 30001, stretch: 0.95, pitch: 1.12 },
+    ]
+    let .Some(s) = Stretcher.prepare(48000, curve, true) else {
+        assert false
+        return
+    }
+    let whole = stretched(mut s, x, 4000)
+    let parts = stretched(mut s, x, 1)
+    // 9000 + the mean of 1.05 and 0.95 over 21001 frames + 0.95 over the rest.
+    assert whole.len() == 35700 && parts.len() == whole.len()
+    for i in 0..whole.len() {
+        assert whole[i].left.to_bits() == parts[i].left.to_bits()
+        assert whole[i].right.to_bits() == parts[i].right.to_bits()
+    }
+}
+
+test "pitch moves alone and follows a curve while the length holds" {
+    let x = Vec.filled(72000, Frame.zero())
+    for i in 0..x.len() { x[i].left = 0.5 * std.f64.sin(std.f64.TAU * 1000.0 * i.to_f64() / 48000.0) }
+    let curve = [
+        StretchPoint { frame: 30000, stretch: 1.0, pitch: 1.25 }, StretchPoint { frame: 34000, stretch: 1.0, pitch: 0.8 },
+    ]
+    let .Some(s) = Stretcher.prepare(48000, curve, false) else {
+        assert false
+        return
+    }
+    let y = stretched(mut s, x, 700)
+    assert y.len() == 72000
+    assert (tone_level(y, 1250.0, 8000, 28000) - 0.5).abs() < 0.001
+    assert (tone_level(y, 800.0, 38000, 64000) - 0.5).abs() < 0.001
+    assert s.latency_input_frames() < 9600
+}
+
+priv fn resonance(hz: f64, center: f64, width: f64) -> f64 {
+    let off = (hz - center) / width
+    1.0 / (1.0 + off * off)
+}
+
+// Amplitude of a two-resonance vowel at one frequency.
+priv fn vowel(hz: f64) -> f64 { 0.02 + resonance(hz, 700.0, 120.0) + 0.5 * resonance(hz, 2400.0, 200.0) }
+
+test "a voice keeps its resonances when its pitch rises" {
+    let x = Vec.filled(60000, Frame.zero())
+    for k in 1u64..60 {
+        let hz = 130.0 * k.to_f64()
+        for i in 0..x.len() { x[i].left += 0.08 * vowel(hz) * std.f64.sin(std.f64.TAU * hz * i.to_f64() / 48000.0 + k.to_f64()) }
+    }
+    let error = [0.0f64, 0.0]
+    for kept in 0u64..2 {
+        let .Some(s) = Stretcher.prepare(48000, constant(1.0, 1.3), kept == 1) else {
+            assert false
+            return
+        }
+        let y = stretched(mut s, x, 2000)
+        for k in 1u64..20 {
+            let hz = 169.0 * k.to_f64()
+            let off = 20.0 * std.f64.log10(tone_level(y, hz, 12000, 48000) / (0.08 * vowel(hz)))
+            error[kept] += off * off / 19.0
+        }
+    }
+    assert std.f64.sqrt(error[1]) < 4.0
+    assert std.f64.sqrt(error[1]) < 0.5 * std.f64.sqrt(error[0])
+}
+
+test "a stretch rejects ratios outside its range and points out of order" {
+    assert Stretcher.prepare(48000, constant(5.0, 1.0), false) is .None
+    assert Stretcher.prepare(48000, constant(2.5, 2.0), false) is .None
+    assert Stretcher.prepare(48000, constant(1.0, std.f64.NAN), false) is .None
+    let backwards = [StretchPoint { frame: 9, stretch: 1.0, pitch: 1.0 }, StretchPoint { frame: 8, stretch: 1.0, pitch: 1.0 }]
+    assert Stretcher.prepare(48000, backwards, false) is .None
+    let none = Vec.new<StretchPoint>()
+    assert Stretcher.prepare(48000, none, false) is .None
+}

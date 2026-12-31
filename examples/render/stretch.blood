@@ -1,0 +1,34 @@
+namespace render
+
+@budget(max_heap_allocs: 0)
+priv fn stretch_blocks(mut s: bruit.Stretcher, input: [bruit.Frame], mut output: [bruit.Frame]) -> bool {
+    for i in 0..(960000 / input.len()) {
+        let used = 0u64
+        while used < input.len() {
+            let counts = s.process(input[used..input.len()], mut output)
+            used += counts.consumed
+        }
+    }
+    output[0].left != 0.0
+}
+
+/// Twenty seconds at both block sizes, moving tempo and pitch along a curve with
+/// formants held, which is the most work a frame can take.
+pub fn stretch() -> u8 {
+    let curve = [
+        bruit.StretchPoint { frame: 0, stretch: 1.03, pitch: 1.0 },
+        bruit.StretchPoint { frame: 960000, stretch: 0.97, pitch: 1.12 },
+    ]
+    let .Some(s) = bruit.Stretcher.prepare(48000, curve, true) else { return 1 }
+    for block in [128u64, 256] {
+        s.reset()
+        let input = Vec.filled(block, bruit.Frame.zero())
+        for i in 0..block {
+            let x = 0.5 * std.f64.sin(std.f64.TAU * i.to_f64() / 128.0)
+            input[i] = bruit.Frame { left: x, right: 0.5 * x }
+        }
+        let output = Vec.filled(block, bruit.Frame.zero())
+        if !stretch_blocks(mut s, input, mut output) { return 1 }
+    }
+    0
+}

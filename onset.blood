@@ -1,0 +1,139 @@
+namespace bruit
+
+priv const FLUX_MEMORY: u64 = 27
+priv const PLACE_BLOCKS: u64 = 68
+
+// Mark where a new hit begins, from growth in the log spectrum: Dixon, "Onset
+// Detection Revisited" (2006). A peak in that growth picks a hit, and the
+// steepest rise of the waveform's own energy nearby places it. The rise must
+// reach a tenth of the greatest energy there, so quiet ripples cannot win. The
+// energy mostly follows slope, which keeps a sustained bass from hiding a click.
+priv struct OnsetDetector {
+    fft: RealFft,
+    window: Vec<f64>,
+    time: Vec<f64>,
+    left: Vec<Bin>,
+    right: Vec<Bin>,
+    levels: Vec<f64>,
+    blocks: Vec<f64>,
+    flux: Vec<f64>,
+    count: u64,
+    hop: u64,
+}
+
+priv fn onset_detector(size: u32) -> Option<OnsetDetector> {
+    let .Some(fft) = RealFft.prepare(size) else { return .None }
+    let n = size.to_u64()
+    let bins = fft.bins()
+    let zero = Bin { re: 0.0, im: 0.0 }
+    .Some(OnsetDetector {
+        fft: move fft, window: hann(n), time: Vec.filled(n, 0.0f64), left: Vec.filled(bins, zero), right: Vec.filled(bins, zero),
+        levels: Vec.filled(bins, 0.0f64), blocks: Vec.filled(PLACE_BLOCKS, 0.0f64), flux: Vec.filled(FLUX_MEMORY, 0.0f64), count: 0, hop: n / 4,
+    })
+}
+
+priv fn hann(n: u64) -> Vec<f64> {
+    let window = Vec.filled(n, 0.0f64)
+    for i in 0..n { window[i] = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / n.to_f64()) }
+    move window
+}
+
+// Source frames the detector must have beyond a hit before it reports it.
+priv fn onset_delay(d: OnsetDetector) -> u64 { 5 * d.hop }
+
+// Run after each hop of new input. The end is the count of source frames seen.
+priv fn detect_onset(mut d: OnsetDetector, source: SourceRing) -> Option<i64> {
+    let n = d.window.len()
+    let start = source.end - n.to_i64()
+    for i in 0..n { d.time[i] = d.window[i] * source_at(source, start + i.to_i64()).left }
+    let _ = d.fft.forward(d.time, mut d.left)
+    for i in 0..n { d.time[i] = d.window[i] * source_at(source, start + i.to_i64()).right }
+    let _ = d.fft.forward(d.time, mut d.right)
+    let growth = 0.0
+    for k in 0..d.levels.len() {
+        let level = std.f64.ln(1.0 + 200.0 / n.to_f64() * std.f64.sqrt(bin_power(d.left[k]) + bin_power(d.right[k])))
+        if d.count != 0 { growth += std.num.max(0.0, level - d.levels[k]) }
+        d.levels[k] = level
+    }
+    d.flux[d.count % FLUX_MEMORY] = growth / d.levels.len().to_f64()
+    d.count += 1
+    if d.count < 5 { return .None }
+    // Judge the frame two hops back, once both its neighbors are known.
+    let candidate = d.count - 3
+    let peak = d.flux[candidate % FLUX_MEMORY]
+    for i in (candidate - 2)..(candidate + 3) {
+        if d.flux[i % FLUX_MEMORY] > peak { return .None }
+    }
+    let first = if candidate > 24 { candidate - 24 } else { 0 }
+    let sum = 0.0
+    for i in first..(candidate - 1) { sum += d.flux[i % FLUX_MEMORY] }
+    if peak <= 3.0 * sum / (candidate - 1 - first).to_f64() + 0.04 { return .None }
+    .Some(d.place(source, source.end - (n / 2 + 2 * d.hop).to_i64()))
+}
+
+priv fn OnsetDetector.place(mut d: OnsetDetector, source: SourceRing, center: i64) -> i64 {
+    let size = (d.hop / 8).to_i64()
+    let start = center - 48 * size
+    let last = source_at(source, start - 1)
+    let most = 0.0
+    for block in 0..d.blocks.len() {
+        let energy = 0.0
+        for i in 0..size {
+            let x = source_at(source, start + block.to_i64() * size + i)
+            let rise = frame_sub(x, last)
+            energy += frame_power(rise) + 0.0002 * frame_power(x)
+            last = x
+        }
+        d.blocks[block] = energy
+        most = std.num.max(most, energy)
+    }
+    let floor = 1.0e-9 * most + 1.0e-12
+    let loudest = 0.0
+    for k in 0..(d.blocks.len() - 3) {
+        loudest = std.num.max(loudest, d.blocks[k] + d.blocks[k + 1] + d.blocks[k + 2] + d.blocks[k + 3])
+    }
+    let best = 0u64
+    let steepest = -std.f64.INFINITY
+    for k in 0..(d.blocks.len() - 4) {
+        let before = floor
+        let after = floor
+        for i in 0u64..4 {
+            if k >= i { before += d.blocks[k - i] }
+            after += d.blocks[k + 1 + i]
+        }
+        let rise = std.f64.ln(after / before)
+        if rise > steepest && after >= 0.1 * loudest {
+            steepest = rise
+            best = k
+        }
+    }
+    start + (best + 1).to_i64() * size
+}
+
+priv fn reset_onsets(mut d: OnsetDetector) {
+    d.count = 0
+    for i in 0..d.levels.len() { d.levels[i] = 0.0 }
+}
+
+priv fn bin_power(b: Bin) -> f64 { b.re * b.re + b.im * b.im }
+priv fn frame_power(x: Frame) -> f64 { x.left * x.left + x.right * x.right }
+
+// Recent input by absolute source frame. Frames before the start read as zero
+// until the ring first wraps, and the capacity keeps readers inside it.
+priv struct SourceRing {
+    frames: Vec<Frame>,
+    end: i64,
+}
+
+priv fn source_at(s: SourceRing, index: i64) -> Frame { s.frames[wrap_index(index, s.frames.len())] }
+
+priv fn source_push(mut s: SourceRing, x: Frame) {
+    s.frames[wrap_index(s.end, s.frames.len())] = x
+    s.end += 1
+}
+
+priv fn wrap_index(index: i64, length: u64) -> u64 {
+    let n = length.to_i64()
+    let r = index % n
+    (if r < 0 { r + n } else { r }).to_u64()
+}

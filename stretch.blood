@@ -1,0 +1,476 @@
+namespace bruit
+
+priv const OVERLAP: u64 = 8
+priv const READ_RADIUS: u64 = 24
+priv const READ_PHASES: u64 = 512
+priv const WAITING_HITS: u64 = 16
+
+@derive(Copy)
+priv struct Hit {
+    source: i64,
+    grain: i64,
+}
+
+// The signal between two hits. Gates in source and grain time divide each hit
+// from what precedes it, so no window spreads an attack backwards.
+priv struct Passage {
+    active: bool,
+    fresh: bool,
+    start: Option<Hit>,
+    end: Option<Hit>,
+    position: i64,
+    offset: f64,
+    turn: Vec<Bin>,
+    left: Vec<Bin>,
+    right: Vec<Bin>,
+}
+
+/// Changes the duration and pitch of a stereo stream independently, along curves.
+pub struct Stretcher {
+    map: TimeMap,
+    pitched: bool,
+    preserve: bool,
+    formants: Formants,
+    fft: RealFft,
+    window: Vec<f64>,
+    scale: f64,
+    fade: i64,
+    source: SourceRing,
+    onsets: OnsetDetector,
+    hits: Vec<Hit>,
+    waiting: u64,
+    last_hit: Option<i64>,
+    passages: Vec<Passage>,
+    current: u64,
+    time: Vec<f64>,
+    left: Vec<Bin>,
+    right: Vec<Bin>,
+    power: Vec<f64>,
+    after: Vec<f64>,
+    owner: Vec<u64>,
+    grains: Vec<Frame>,
+    kernel: Vec<f64>,
+    hop: i64,
+    made: u64,
+    finished: Option<i64>,
+}
+
+priv fn passage(bins: u64) -> Passage {
+    let zero = Bin { re: 0.0, im: 0.0 }
+    Passage {
+        active: false, fresh: true, start: .None, end: .None, position: 0, offset: 0.0,
+        turn: Vec.filled(bins, zero), left: Vec.filled(bins, zero), right: Vec.filled(bins, zero),
+    }
+}
+
+/// Prepare a stretch along at least one point. Stretch, pitch and their product
+/// must stay within 0.25 to 4. Preserving formants holds the resonances of a
+/// voice in place while its pitch moves.
+///
+/// This is a phase vocoder with one rotation per spectral peak, after Laroche
+/// and Dolson, "Improved Phase Vocoder Time-Scale Modification of Audio" (1999).
+/// Both channels share each rotation, which keeps their level and timing
+/// differences. Every step compares two source windows exactly one hop apart, so
+/// it needs no phase unwrapping and copies the source unchanged at unity.
+///
+/// At each detected hit the stream restarts and copies the attack at unity speed,
+/// then recovers its place. A tone that continues across the hit keeps its phase.
+/// Hits closer together than about 0.1 s of grain time share one restart. Pitch
+/// changes come from reading the stretched stream at another rate.
+pub fn Stretcher.prepare(rate: u32, points: [StretchPoint], preserve_formants: bool) -> Option<Stretcher> {
+    if rate < 8000 { return .None }
+    let .Some(map) = time_map(points) else { return .None }
+    let pitched = false
+    for i in 0..points.len() { pitched = pitched || points[i].pitch != 1.0 }
+    // About 85 ms resolves the harmonics of a 41 Hz note.
+    let size = 512u32
+    while size.to_f64() < 0.0853 * rate.to_f64() { size *= 2 }
+    let .Some(fft) = RealFft.prepare(size) else { return .None }
+    let .Some(onsets) = onset_detector(size / 8) else { return .None }
+    let .Some(shape) = formants(size, rate) else { return .None }
+    let n = size.to_u64()
+    let bins = fft.bins()
+    let window = hann(n)
+    let square = 0.0
+    for i in 0..n { square += window[i] * window[i] }
+    let zero = Bin { re: 0.0, im: 0.0 }
+    let s = Stretcher {
+        map: move map, pitched: pitched, preserve: preserve_formants && pitched, formants: move shape, fft: move fft, window: move window,
+        scale: (n / OVERLAP).to_f64() / square, fade: (n / 64).to_i64(),
+        source: SourceRing { frames: Vec.filled(8 * n, Frame.zero()), end: 0 }, onsets: move onsets,
+        hits: Vec.filled(WAITING_HITS, Hit { source: 0, grain: 0 }), waiting: 0, last_hit: .None,
+        passages: [passage(bins), passage(bins)], current: 0, time: Vec.filled(n, 0.0f64),
+        left: Vec.filled(bins, zero), right: Vec.filled(bins, zero), power: Vec.filled(bins, 0.0f64),
+        after: Vec.filled(bins, 0.0f64), owner: Vec.filled(bins, 0u64), grains: Vec.filled(2 * n, Frame.zero()),
+        kernel: if pitched { reader_kernel() } else { [] }, hop: 0, made: 0, finished: .None,
+    }
+    s.reset()
+    .Some(move s)
+}
+
+// A Blackman-windowed sinc sampled from its center outwards.
+priv fn reader_kernel() -> Vec<f64> {
+    let kernel = Vec.filled(READ_RADIUS * READ_PHASES + 2, 0.0f64)
+    kernel[0] = 0.96
+    for i in 1..(READ_RADIUS * READ_PHASES) {
+        let distance = i.to_f64() / READ_PHASES.to_f64()
+        let angle = std.f64.PI * distance
+        let w = angle / READ_RADIUS.to_f64()
+        kernel[i] = std.f64.sin(0.96 * angle) / angle * (0.42 + 0.5 * std.f64.cos(w) + 0.08 * std.f64.cos(2.0 * w))
+    }
+    move kernel
+}
+
+priv fn Stretcher.size(s: Stretcher) -> i64 { s.window.len().to_i64() }
+priv fn Stretcher.step(s: Stretcher) -> i64 { (s.window.len() / OVERLAP).to_i64() }
+
+priv fn nearest(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+
+// Open or close a passage over the fade that ends just ahead of a hit. Source
+// and output time each apply one gate, so an unstretched fade sums to
+// sin^2 + cos^2 = 1.
+priv fn gate(s: Stretcher, index: i64, at: i64, opening: bool) -> f64 {
+    let start = at - s.fade - s.fade / 8
+    if index <= start { return if opening { 0.0 } else { 1.0 } }
+    if index >= start + s.fade { return if opening { 1.0 } else { 0.0 } }
+    let angle = 0.5 * std.f64.PI * (index - start).to_f64() / s.fade.to_f64()
+    if opening { std.f64.sin(angle) } else { std.f64.cos(angle) }
+}
+
+priv fn Stretcher.analyze(mut s: Stretcher, center: i64, start: Option<i64>, end: Option<i64>) {
+    let n = s.size()
+    let first = center - n / 2
+    for channel in 0u64..2 {
+        for i in 0..n {
+            let index = first + i
+            let x = source_at(s.source, index)
+            let g = s.window[i.to_u64()]
+            if start is .Some(at) { g *= gate(s, index, at, true) }
+            if end is .Some(at) { g *= gate(s, index, at, false) }
+            s.time[i.to_u64()] = g * (if channel == 0 { x.left } else { x.right })
+        }
+        if channel == 0 { let _ = s.fft.forward(s.time, mut s.left) }
+        else { let _ = s.fft.forward(s.time, mut s.right) }
+    }
+}
+
+priv fn Stretcher.measure_power(mut s: Stretcher) {
+    for k in 0..s.power.len() { s.power[k] = bin_power(s.left[k]) + bin_power(s.right[k]) }
+}
+
+// Give each bin the peak whose region holds it. Regions meet at the quietest bin.
+priv fn Stretcher.assign_peaks(mut s: Stretcher) {
+    let bins = s.power.len()
+    let start = 0u64
+    let peak = 0u64
+    let found = false
+    for k in 2..(bins - 2) {
+        let x = s.power[k]
+        if x > s.power[k - 1] && x > s.power[k - 2] && x >= s.power[k + 1] && x >= s.power[k + 2] {
+            if found {
+                let border = peak
+                for i in peak..k { if s.power[i] < s.power[border] { border = i } }
+                for i in start..border { s.owner[i] = peak }
+                start = border
+            }
+            peak = k
+            found = true
+        }
+    }
+    for i in start..bins { s.owner[i] = if found { peak } else { i } }
+}
+
+priv fn turned(x: Bin, turn: Bin, gain: f64) -> Bin {
+    Bin { re: gain * (x.re * turn.re - x.im * turn.im), im: gain * (x.re * turn.im + x.im * turn.re) }
+}
+
+// The unit rotation from b to a, summed over both channels.
+priv fn unit_turn(a_left: Bin, a_right: Bin, b_left: Bin, b_right: Bin) -> Option<Bin> {
+    let re = a_left.re * b_left.re + a_left.im * b_left.im + a_right.re * b_right.re + a_right.im * b_right.im
+    let im = a_left.im * b_left.re - a_left.re * b_left.im + a_right.im * b_right.re - a_right.re * b_right.im
+    let size = std.f64.sqrt(re * re + im * im)
+    if size > 1.0e-200 { .Some(Bin { re: re / size, im: im / size }) } else { .None }
+}
+
+priv fn hit_source(hit: Option<Hit>) -> Option<i64> { if hit is .Some(h) { .Some(h.source) } else { .None } }
+
+priv fn Stretcher.render_passage(mut s: Stretcher, which: u64, grain: i64) {
+    let n = s.size()
+    let target = source_of_grain(s.map, grain.to_f64())
+    let start = hit_source(s.passages[which].start)
+    let end = hit_source(s.passages[which].end)
+    let position = nearest(target)
+    let copying = false
+    if s.passages[which].start is .Some(hit) {
+        if grain <= hit.grain + n / 2 {
+            copying = true
+            position = hit.source + grain - hit.grain
+            s.passages[which].offset = position.to_f64() - target
+        }
+    }
+    if !copying {
+        let offset = s.passages[which].offset * 0.7
+        if offset.abs() < 0.5 { offset = 0.0 }
+        s.passages[which].offset = offset
+        position = nearest(target + offset)
+    }
+    let fresh = s.passages[which].fresh
+    let steady = !fresh && position == s.passages[which].position + s.step()
+    if !fresh && !steady {
+        s.analyze(position - s.step(), start, end)
+        for k in 0..s.left.len() {
+            let turn = unit_turn(s.passages[which].left[k], s.passages[which].right[k], s.left[k], s.right[k])
+            if turn is .Some(t) { s.passages[which].turn[k] = t }
+        }
+    }
+    s.analyze(position, start, end)
+    s.measure_power()
+    s.assign_peaks()
+    let pitch = 1.0
+    if s.preserve {
+        pitch = pitch_at(s.map, target)
+        measure_formants(mut s.formants, s.power)
+    }
+    // Take each region's turn from its peak before overwriting any turn.
+    for k in 0..s.left.len() {
+        let from = if fresh { k } else { s.owner[k] }
+        let turn = s.passages[which].turn[from]
+        let gain = if s.preserve { formant_gain(s.formants, k, pitch) } else { 1.0 }
+        s.passages[which].left[k] = turned(s.left[k], turn, gain)
+        s.passages[which].right[k] = turned(s.right[k], turn, gain)
+        s.left[k] = turn
+    }
+    for k in 0..s.left.len() { s.passages[which].turn[k] = s.left[k] }
+    s.passages[which].position = position
+    s.passages[which].fresh = false
+    s.overlap(which, grain)
+}
+
+priv fn Stretcher.overlap(mut s: Stretcher, which: u64, grain: i64) {
+    let n = s.size()
+    let first = grain - n / 2
+    for channel in 0u64..2 {
+        if channel == 0 { let _ = s.fft.inverse(s.passages[which].left, mut s.time) }
+        else { let _ = s.fft.inverse(s.passages[which].right, mut s.time) }
+        for i in 0..n {
+            let index = first + i
+            let g = s.window[i.to_u64()] * s.scale
+            if s.passages[which].start is .Some(hit) { g *= gate(s, index, hit.grain, true) }
+            if s.passages[which].end is .Some(hit) { g *= gate(s, index, hit.grain, false) }
+            let slot = wrap_index(index, s.grains.len())
+            if channel == 0 { s.grains[slot].left += g * s.time[i.to_u64()] }
+            else { s.grains[slot].right += g * s.time[i.to_u64()] }
+        }
+    }
+}
+
+// Open the passage after a hit. Bins whose energy doubles in a window over the
+// attack start in phase with the source. The rest carry the old rotation, advanced by the difference
+// between the output and source distances to the hit.
+priv fn Stretcher.open_passage(mut s: Stretcher, old: u64, hit: Hit, grain: i64) {
+    let new = 1 - old
+    let n = s.size()
+    let step = s.step()
+    let one = Bin { re: 1.0, im: 0.0 }
+    s.passages[new].active = true
+    s.passages[new].fresh = true
+    s.passages[new].start = .Some(hit)
+    s.passages[new].end = .None
+    s.passages[new].offset = 0.0
+    if s.passages[old].fresh {
+        for k in 0..s.left.len() { s.passages[new].turn[k] = one }
+        return
+    }
+    let position = s.passages[old].position
+    let drift = ((hit.grain - (grain - step)) - (hit.source - position)).to_f64()
+    s.analyze(hit.source + n / 4, .None, .None)
+    s.measure_power()
+    for k in 0..s.power.len() { s.after[k] = s.power[k] }
+    let before = std.num.min(position, hit.source - n / 2 - 2 * s.fade)
+    s.analyze(before - step, .None, .None)
+    for k in 0..s.left.len() {
+        s.passages[new].left[k] = s.left[k]
+        s.passages[new].right[k] = s.right[k]
+    }
+    s.analyze(before, .None, .None)
+    s.measure_power()
+    s.assign_peaks()
+    for k in 0..s.left.len() {
+        let peak = s.owner[k]
+        let turn = one
+        if s.after[k] < 2.0 * s.power[k] {
+            let advance = unit_turn(s.left[peak], s.right[peak], s.passages[new].left[peak], s.passages[new].right[peak])
+            if advance is .Some(a) {
+                let expected = std.f64.TAU * peak.to_f64() / OVERLAP.to_f64()
+                let excess = std.f64.atan2(a.im, a.re) - expected
+                excess -= std.f64.TAU * std.f64.floor(excess / std.f64.TAU + 0.5)
+                let phase = (expected + excess) / step.to_f64() * drift
+                turn = turned(s.passages[old].turn[peak], Bin { re: std.f64.cos(phase), im: std.f64.sin(phase) }, 1.0)
+            }
+        }
+        s.passages[new].turn[k] = turn
+    }
+}
+
+// The next waiting hit closes a passage that has no end yet.
+priv fn Stretcher.close_passage(mut s: Stretcher, which: u64) {
+    if s.waiting == 0 || !s.passages[which].active || s.passages[which].end is .Some(_) { return }
+    s.passages[which].end = .Some(s.hits[0])
+    s.waiting -= 1
+    for i in 0..s.waiting { s.hits[i] = s.hits[i + 1] }
+}
+
+priv fn Stretcher.render_hop(mut s: Stretcher) {
+    let n = s.size()
+    let grain = s.hop * s.step()
+    for i in (grain + n / 2 - s.step())..(grain + n / 2) {
+        let slot = wrap_index(i, s.grains.len())
+        s.grains[slot] = Frame.zero()
+    }
+    s.close_passage(s.current)
+    if s.passages[s.current].end is .Some(hit) {
+        if grain > hit.grain + n / 2 {
+            s.passages[s.current].active = false
+            s.current = 1 - s.current
+            s.close_passage(s.current)
+        } else if grain >= hit.grain - n / 2 && !s.passages[1 - s.current].active {
+            s.open_passage(s.current, hit, grain)
+        }
+    }
+    s.render_passage(s.current, grain)
+    if s.passages[1 - s.current].active {
+        s.close_passage(1 - s.current)
+        s.render_passage(1 - s.current, grain)
+    }
+    s.hop += 1
+}
+
+// Source frames a hop needs: its window at the greatest copy offset, and a full
+// window beyond any hit that opens within half a window of grain time.
+priv fn Stretcher.required(s: Stretcher, hop: i64) -> i64 {
+    let n = s.size()
+    let grain = (hop * s.step()).to_f64()
+    let reach = std.num.max(source_of_grain(s.map, grain), source_of_grain(s.map, grain + (n / 2).to_f64()))
+    std.f64.ceil(reach).to_i64() + n + 2 * s.fade + onset_delay(s.onsets).to_i64()
+}
+
+priv fn Stretcher.accept(mut s: Stretcher, x: Frame) {
+    source_push(mut s.source, x)
+    if s.source.end % s.onsets.hop.to_i64() != 0 { return }
+    let .Some(at) = detect_onset(mut s.onsets, s.source) else { return }
+    let grain = nearest(grain_at(s.map, at.to_f64()))
+    if s.last_hit is .Some(last) && grain - last < s.size() + s.step() { return }
+    if s.waiting == WAITING_HITS { return }
+    s.hits[s.waiting] = Hit { source: at, grain: grain }
+    s.waiting += 1
+    s.last_hit = .Some(grain)
+}
+
+// Grain frames before this index are complete.
+priv fn Stretcher.ready(s: Stretcher) -> i64 { s.hop * s.step() - s.size() / 2 }
+
+@derive(Copy)
+priv struct ReadPoint {
+    grain: f64,
+    width: f64,
+}
+
+priv fn Stretcher.read_point(s: Stretcher, output: u64) -> ReadPoint {
+    if !s.pitched { return ReadPoint { grain: output.to_f64(), width: 0.0 } }
+    let source = source_of_output(s.map, output.to_f64())
+    ReadPoint { grain: grain_at(s.map, source), width: std.num.max(1.0, pitch_at(s.map, source)) }
+}
+
+priv fn ReadPoint.last(p: ReadPoint) -> i64 { std.f64.floor(p.grain + p.width * READ_RADIUS.to_f64()).to_i64() }
+
+// Reading faster than one grain frame per output frame widens the kernel, which
+// lowers its cutoff and removes what would alias.
+priv fn Stretcher.read(s: Stretcher, p: ReadPoint) -> Frame {
+    if p.width == 0.0 { return s.grains[wrap_index(p.grain.to_i64(), s.grains.len())] }
+    let y = Frame.zero()
+    let first = std.f64.ceil(p.grain - p.width * READ_RADIUS.to_f64()).to_i64()
+    for i in first..(p.last() + 1) {
+        let place = (i.to_f64() - p.grain).abs() / p.width * READ_PHASES.to_f64()
+        let k = place.to_u64()
+        let a = s.kernel[k]
+        let gain = (a + (place - k.to_f64()) * (s.kernel[k + 1] - a)) / p.width
+        // Nothing precedes the stream, and the ring holds no such frames.
+        let x = if i < 0 { Frame.zero() } else { s.grains[wrap_index(i, s.grains.len())] }
+        y.left += gain * x.left
+        y.right += gain * x.right
+    }
+    y
+}
+
+/// Fill the caller's output slice or stop when more input is needed. Supply the
+/// unconsumed input on the next call. An empty output consumes no input.
+pub fn Stretcher.process(mut s: Stretcher, input: [Frame], mut output: [Frame]) -> Counts {
+    if s.finished is .Some(_) { return Counts { consumed: 0, written: 0 } }
+    let used = 0u64
+    let made = 0u64
+    while made < output.len() {
+        let point = s.read_point(s.made)
+        while s.ready() <= point.last() {
+            let needed = s.required(s.hop)
+            while s.source.end < needed && used < input.len() {
+                s.accept(input[used])
+                used += 1
+            }
+            if s.source.end < needed { return Counts { consumed: used, written: made } }
+            s.render_hop()
+        }
+        output[made] = s.read(point)
+        made += 1
+        s.made += 1
+    }
+    Counts { consumed: used, written: made }
+}
+
+/// Finish the stream. The total length is the curve's output time for the source
+/// length, rounded to the nearest frame. Call until it returns zero with a
+/// nonempty destination, then reset.
+pub fn Stretcher.drain(mut s: Stretcher, mut output: [Frame]) -> u64 {
+    if output.len() == 0 { return 0 }
+    if s.finished is .None { s.finished = .Some(s.source.end) }
+    let .Some(length) = s.finished else { return 0 }
+    let total = nearest(output_at(s.map, length.to_f64())).to_u64()
+    let n = std.num.min(output.len(), total - s.made)
+    for i in 0..n {
+        let point = s.read_point(s.made)
+        while s.ready() <= point.last() {
+            while s.source.end < s.required(s.hop) { s.accept(Frame.zero()) }
+            s.render_hop()
+        }
+        output[i] = s.read(point)
+        s.made += 1
+    }
+    n
+}
+
+/// Source frames needed before the first output frame.
+pub fn Stretcher.latency_input_frames(s: Stretcher) -> u64 {
+    let hop = (s.read_point(0).last() + s.size() / 2) / s.step()
+    s.required(hop).to_u64()
+}
+
+pub fn Stretcher.reset(mut s: Stretcher) {
+    for i in 0..s.source.frames.len() { s.source.frames[i] = Frame.zero() }
+    for i in 0..s.grains.len() { s.grains[i] = Frame.zero() }
+    s.source.end = 0
+    reset_onsets(mut s.onsets)
+    s.waiting = 0
+    s.last_hit = .None
+    s.current = 0
+    s.passages[0].active = true
+    s.passages[1].active = false
+    for i in 0u64..2 {
+        s.passages[i].fresh = true
+        s.passages[i].start = .None
+        s.passages[i].end = .None
+        s.passages[i].offset = 0.0
+    }
+    for k in 0..s.left.len() { s.passages[0].turn[k] = Bin { re: 1.0, im: 0.0 } }
+    s.hop = -(OVERLAP / 2).to_i64()
+    s.made = 0
+    s.finished = .None
+}
