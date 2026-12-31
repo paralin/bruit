@@ -1,0 +1,28 @@
+namespace render
+
+@budget(max_heap_allocs: 0)
+priv fn binaural_block(mut b: bruit.Binaural, input: [f64], mut output: [bruit.Frame]) -> u64 {
+    b.process(input, mut output)
+}
+
+/// Ten seconds at both block sizes: the direct path and six first reflections
+/// of a source that crosses the room.
+pub fn binaural() -> u8 {
+    let room = bruit.Shoebox { width: 5.0, depth: 6.0, height: 3.0,
+        listener: bruit.Position { right: 2.0, ahead: 2.0, above: 1.2 }, reflection: 0.6, order: 1 }
+    let start = bruit.Position { right: -1.5, ahead: 1.0, above: 0.0 }
+    let .Some(b) = bruit.Binaural.prepare(48000, bruit.BinauralConfig { head_radius: 0.0875, space: .Room(room) }, start)
+        else { return 1 }
+    for block in [128u64, 256] {
+        let input = Vec.filled(block, 0.0f64)
+        let output = Vec.filled(block, bruit.Frame.zero())
+        b.reset()
+        if !b.move_to(bruit.Position { right: 2.5, ahead: 1.0, above: 0.4 }, 10.0) { return 1 }
+        for i in 0..block { input[i] = std.f64.sin(std.f64.TAU * i.to_f64() / 128.0) }
+        for pass in 0..(480000 / block) {
+            if binaural_block(mut b, input, mut output) != block { return 1 }
+        }
+        if !std.f64.is_finite(output[0].left) { return 1 }
+    }
+    0
+}

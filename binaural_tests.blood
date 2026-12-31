@@ -1,0 +1,151 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn place(mut b: Binaural, input: [f64], mut output: [Frame]) -> u64 { b.process(input, mut output) }
+
+priv fn open_config() -> BinauralConfig { BinauralConfig { head_radius: 0.0875, space: .Open(4.0) } }
+
+priv fn room_config(order: u32) -> BinauralConfig {
+    BinauralConfig { head_radius: 0.0875, space: .Room(Shoebox { width: 5.0, depth: 6.0, height: 3.0,
+        listener: Position { right: 2.0, ahead: 2.0, above: 1.2 }, reflection: 0.5, order: order }) }
+}
+
+priv fn at_azimuth(degrees: f64) -> Position {
+    let angle = degrees * std.f64.PI / 180.0
+    Position { right: std.f64.sin(angle), ahead: std.f64.cos(angle), above: 0.0 }
+}
+
+priv fn ear_spectrum(output: Vec<Frame>, hz: f64) -> StereoBin {
+    let sum = StereoBin.zero()
+    for i in 0..output.len() {
+        let phase = std.f64.TAU * hz * i.to_f64() / 48000.0
+        sum.left.re += output[i].left * std.f64.cos(phase)
+        sum.left.im -= output[i].left * std.f64.sin(phase)
+        sum.right.re += output[i].right * std.f64.cos(phase)
+        sum.right.im -= output[i].right * std.f64.sin(phase)
+    }
+    sum
+}
+
+priv fn level_db(b: Bin) -> f64 { 10.0 * std.f64.log10(b.re * b.re + b.im * b.im) }
+
+priv struct Reference {
+    azimuth: f64,
+    delay_us: f64,
+    left_db: [f64; 4],
+    right_db: [f64; 4],
+}
+
+// Exact rigid-sphere levels at 250, 1000, 4000 and 8000 Hz and the 500 Hz
+// interaural delay, computed separately from the series in SciPy's spherical
+// Bessel functions.
+test "each ear follows the exact rigid-sphere response at four directions" {
+    let table = [
+        Reference { azimuth: 0.0, delay_us: 0.0, left_db: [-0.2411, 0.9865, 2.1673, 2.4528], right_db: [-0.2411, 0.9865, 2.1673, 2.4528] },
+        Reference { azimuth: 45.0, delay_us: 554.72, left_db: [-0.0962, -2.1386, -4.7149, -5.4463], right_db: [0.1057, 3.1974, 5.1446, 5.5836] },
+        Reference { azimuth: 90.0, delay_us: 758.99, left_db: [0.1046, 0.8900, 1.0028, -0.1588], right_db: [0.3661, 3.7387, 5.6971, 5.9196] },
+        Reference { azimuth: -30.0, delay_us: -398.98, left_db: [-0.0415, 2.7645, 4.5018, 5.0960], right_db: [-0.1908, -2.0998, -1.4348, -2.8023] },
+    ]
+    let input = Vec.filled(512, 0.0f64)
+    input[0] = 1.0
+    let output = Vec.filled(512, Frame.zero())
+    for entry in table {
+        let .Some(b) = Binaural.prepare(48000, open_config(), at_azimuth(entry.azimuth)) else {
+            assert false
+            return
+        }
+        assert place(mut b, input, mut output) == 512
+        for i in 0..4 {
+            let r = ear_spectrum(output, [250.0f64, 1000.0, 4000.0, 8000.0][i])
+            assert (level_db(r.left) - entry.left_db[i]).abs() < 0.35
+            assert (level_db(r.right) - entry.right_db[i]).abs() < 0.35
+        }
+        let r = ear_spectrum(output, 500.0)
+        let re = r.right.re * r.left.re + r.right.im * r.left.im
+        let im = r.right.im * r.left.re - r.right.re * r.left.im
+        let delay_us = std.f64.atan2(im, re) / (std.f64.TAU * 500.0) * 1.0e6
+        // Listeners detect interaural delays down to about 10 microseconds.
+        assert (delay_us - entry.delay_us).abs() < 10.0
+    }
+}
+
+test "room reflections arrive after their mirrored path and lose level at each wall" {
+    let source = Position { right: 1.0, ahead: 1.0, above: 0.0 }
+    let input = Vec.filled(2048, 0.0f64)
+    input[0] = 1.0
+    let outputs = [Vec.filled(2048, Frame.zero()), Vec.filled(2048, Frame.zero())]
+    for order in 0u32..2 {
+        let config = room_config(order)
+        let .Some(b) = Binaural.prepare(48000, config, source) else {
+            assert false
+            return
+        }
+        assert b.images.len() == (if order == 0 { 1 } else { 7 })
+        assert place(mut b, input, mut outputs[order.to_u64()]) == 2048
+    }
+    // The floor is the nearest first-order path: 2.4 m below at 1.41 m away.
+    let floor = std.f64.sqrt(2.0 + 5.76)
+    let arrival = (floor - 0.0875) / 343.0 * 48000.0
+    let direct = 0.0
+    let total = 0.0
+    for i in 0..2048 {
+        let extra = (outputs[1][i].left - outputs[0][i].left).abs() + (outputs[1][i].right - outputs[0][i].right).abs()
+        if i.to_f64() < arrival { assert extra < 0.002 }
+        direct += outputs[0][i].left
+        total += outputs[1][i].left
+    }
+    // At DC the head vanishes, so each path adds its wall loss over distance.
+    let want = 1.0 / std.f64.sqrt(2.0)
+    assert (direct - want).abs() < 0.01
+    want += 0.5 * (1.0 / floor + 1.0 / std.f64.sqrt(2.0 + 12.96) + 3.0 / std.f64.sqrt(26.0) + 1.0 / std.f64.sqrt(50.0))
+    assert (total - want).abs() < 0.02
+    let config = room_config(2)
+    let .Some(b) = Binaural.prepare(48000, config, source) else {
+        assert false
+        return
+    }
+    assert b.images.len() == 25
+    assert !b.move_to(Position { right: 3.5, ahead: 0.0, above: 0.0 }, 1.0)
+}
+
+test "a moving source stays continuous, settles on its new direction, and ignores block size" {
+    let .Some(b) = Binaural.prepare(48000, open_config(), at_azimuth(-90.0)) else {
+        assert false
+        return
+    }
+    let input = Vec.filled(12000, 0.0f64)
+    for i in 0..input.len() { input[i] = std.f64.sin(std.f64.TAU * 500.0 * i.to_f64() / 48000.0) }
+    let whole = Vec.filled(12000, Frame.zero())
+    let parts = Vec.filled(12000, Frame.zero())
+    // A 1 m/s pass around the front keeps the gain near one.
+    assert b.move_to(at_azimuth(0.0), 0.1)
+    assert place(mut b, input, mut whole) == 12000
+    for i in 400..12000 {
+        assert (whole[i].left - whole[i - 1].left).abs() < 0.13
+        assert (whole[i].right - whole[i - 1].right).abs() < 0.13
+    }
+    let .Some(fresh) = Binaural.prepare(48000, open_config(), at_azimuth(0.0)) else {
+        assert false
+        return
+    }
+    assert place(mut fresh, input, mut parts) == 12000
+    for i in 6000..12000 {
+        assert (whole[i].left - parts[i].left).abs() < 1.0e-9
+        assert (whole[i].right - parts[i].right).abs() < 1.0e-9
+    }
+    b.reset()
+    assert b.move_to(at_azimuth(0.0), 0.1)
+    let at = 0u64
+    let size = 1u64
+    while at < 12000 {
+        let end = std.num.min(12000, at + size)
+        let out = parts.items.slice_mut(at, end)
+        assert place(mut b, input.items.slice(at, end), mut out) == end - at
+        at = end
+        size = size * 3 % 257 + 1
+    }
+    for i in 0..12000 {
+        assert parts[i].left.to_bits() == whole[i].left.to_bits()
+        assert parts[i].right.to_bits() == whole[i].right.to_bits()
+    }
+}

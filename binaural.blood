@@ -1,0 +1,431 @@
+namespace bruit
+
+priv const SOUND_SPEED: f64 = 343.0
+priv const EAR_ROWS: u64 = 73
+priv const EAR_RADIUS: u64 = 12
+priv const EAR_PHASES: u64 = 64
+priv const CONTROL_FRAMES: u64 = 32
+
+/// Metres from the center of the head, with the listener facing ahead.
+@derive(Copy)
+pub struct Position {
+    pub right: f64,
+    pub ahead: f64,
+    pub above: f64,
+}
+
+/// A rectangular room. The listener's position is measured from the left, rear
+/// floor corner. Reflection is the pressure kept at each wall, and order is the
+/// greatest number of walls a rendered path may meet, up to three.
+@derive(Copy)
+pub struct Shoebox {
+    pub width: f64,
+    pub depth: f64,
+    pub height: f64,
+    pub listener: Position,
+    pub reflection: f64,
+    pub order: u32,
+}
+
+/// Open space renders only the direct path, up to a greatest distance in metres.
+@derive(Copy)
+pub enum Space {
+    Open(f64),
+    Room(Shoebox),
+}
+
+pub struct BinauralConfig {
+    pub head_radius: f64,
+    pub space: Space,
+}
+
+// One mirrored copy of the source: mirror * position + offset.
+@derive(Copy)
+priv struct Image {
+    mirror: Position,
+    offset: Position,
+    gain: f64,
+}
+
+@derive(Copy)
+priv struct EarTarget {
+    delay: f64,
+    row: f64,
+    gain: f64,
+}
+
+priv struct EarPath {
+    now: EarTarget,
+    next: EarTarget,
+    history: Vec<f64>,
+}
+
+pub struct Binaural {
+    images: Vec<Image>,
+    ears: Vec<EarPath>,
+    space: Space,
+    head_radius: f64,
+    rate: f64,
+    responses: Vec<f64>,
+    taps: u64,
+    lead: u64,
+    kernel: Vec<f64>,
+    ring: Vec<f64>,
+    head: u64,
+    slot: u64,
+    step: u64,
+    initial: Position,
+    from: Position,
+    to: Position,
+    move_frames: u64,
+    moved: u64,
+}
+
+/// Render a mono source around a rigid spherical head, with early reflections
+/// from a rectangular room. Each path arrives after its real travel time and
+/// falls to unit gain at one metre. Paths shorter than two head radii render at
+/// that distance.
+///
+/// The ear response is the exact far-field solution for a plane wave on a rigid
+/// sphere: Duda and Martens, "Range dependence of the response of a spherical
+/// head model" (1998). Its delay follows Woodworth's formula and the remainder
+/// is a 1 ms filter for every 2.5 degrees. Reflections use Allen and Berkley,
+/// "Image method for efficiently simulating small-room acoustics" (1979). The
+/// model contains no measured data. It has no ear flaps or torso, so a source
+/// ahead sounds the same as one behind it or above it at the same side angle.
+pub fn Binaural.prepare(rate: u32, config: BinauralConfig, position: Position) -> Option<Binaural> {
+    let a = config.head_radius
+    if rate < 8000 || !(a >= 0.03 && a <= 0.3) || !valid_space(config.space) || !inside(config.space, position) { return .None }
+    let hz = rate.to_f64()
+    let images = mirror_images(config.space)
+    let taps = std.f64.round(0.001 * hz).to_u64()
+    let lead = std.f64.round(0.000125 * hz).to_u64()
+    let .Some(responses) = sphere_responses(hz, a, taps, lead) else { return .None }
+    let kernel = Vec.filled((EAR_PHASES + 1) * 2 * EAR_RADIUS, 0.0f64)
+    for i in 0..(EAR_PHASES + 1) { make_kernel(mut kernel, i, EAR_PHASES, EAR_RADIUS, 1.0) }
+    let ears = Vec.with_capacity<EarPath>(2 * images.len())
+    for i in 0..(2 * images.len()) {
+        let zero = EarTarget { delay: 0.0, row: 0.0, gain: 0.0 }
+        ears.push(EarPath { now: zero, next: zero, history: Vec.filled(taps, 0.0f64) })
+    }
+    let longest = (greatest_distance(config.space, images) + 4.0 * a) / SOUND_SPEED * hz
+    let b = Binaural {
+        images: move images, ears: move ears, space: config.space, head_radius: a, rate: hz,
+        responses: move responses, taps: taps, lead: lead, kernel: move kernel,
+        ring: Vec.filled(longest.to_u64() + 2 * EAR_RADIUS + 2, 0.0f64), head: 0, slot: 0, step: 0,
+        initial: position, from: position, to: position, move_frames: 0, moved: 0,
+    }
+    b.settle()
+    .Some(move b)
+}
+
+priv fn valid_space(space: Space) -> bool {
+    match space {
+        .Open(distance) => distance > 0.0 && distance <= 1000.0,
+        .Room(r) => {
+            r.width > 0.0 && r.width <= 100.0 && r.depth > 0.0 && r.depth <= 100.0
+                && r.height > 0.0 && r.height <= 100.0 && r.reflection >= 0.0 && r.reflection <= 1.0 && r.order <= 3
+                && inside(space, Position { right: 0.0, ahead: 0.0, above: 0.0 })
+        },
+    }
+}
+
+priv fn inside(space: Space, p: Position) -> bool {
+    match space {
+        .Open(distance) => length(p) <= distance,
+        .Room(r) => {
+            let x = r.listener.right + p.right
+            let y = r.listener.ahead + p.ahead
+            let z = r.listener.above + p.above
+            x >= 0.0 && x <= r.width && y >= 0.0 && y <= r.depth && z >= 0.0 && z <= r.height
+        },
+    }
+}
+
+priv fn length(p: Position) -> f64 { std.f64.sqrt(p.right * p.right + p.ahead * p.ahead + p.above * p.above) }
+
+priv fn between(a: Position, b: Position, t: f64) -> Position {
+    Position {
+        right: a.right + t * (b.right - a.right), ahead: a.ahead + t * (b.ahead - a.ahead),
+        above: a.above + t * (b.above - a.above),
+    }
+}
+
+// One wall axis: copy k = 2n keeps the source's side and meets |2n| walls, and
+// copy k = 2n - 1 mirrors it and meets |2n - 1| walls.
+priv fn axis_offset(k: i64, size: f64, listener: f64) -> f64 {
+    if k % 2 == 0 { k.to_f64() * size } else { (k + 1).to_f64() * size - 2.0 * listener }
+}
+
+priv fn mirror_images(space: Space) -> Vec<Image> {
+    let images = Vec.new<Image>()
+    match space {
+        .Open(_) => images.push(Image {
+            mirror: Position { right: 1.0, ahead: 1.0, above: 1.0 },
+            offset: Position { right: 0.0, ahead: 0.0, above: 0.0 }, gain: 1.0,
+        }),
+        .Room(r) => {
+            let order = r.order.to_i64()
+            for i in (-order)..(order + 1) {
+                for j in (-order)..(order + 1) {
+                    for k in (-order)..(order + 1) {
+                        let walls = i.abs() + j.abs() + k.abs()
+                        if walls <= order {
+                            images.push(Image {
+                                mirror: Position {
+                                    right: if i % 2 == 0 { 1.0 } else { -1.0 },
+                                    ahead: if j % 2 == 0 { 1.0 } else { -1.0 },
+                                    above: if k % 2 == 0 { 1.0 } else { -1.0 },
+                                },
+                                offset: Position {
+                                    right: axis_offset(i, r.width, r.listener.right),
+                                    ahead: axis_offset(j, r.depth, r.listener.ahead),
+                                    above: axis_offset(k, r.height, r.listener.above),
+                                },
+                                gain: std.f64.pow(r.reflection, walls.to_f64()),
+                            })
+                        }
+                    }
+                }
+            }
+        },
+    }
+    move images
+}
+
+priv fn greatest_distance(space: Space, images: Vec<Image>) -> f64 {
+    match space {
+        .Open(distance) => distance,
+        .Room(r) => {
+            let greatest = 0.0
+            for i in 0..images.len() {
+                let o = images[i].offset
+                greatest = std.num.max(greatest, length(Position {
+                    right: o.right.abs() + r.width, ahead: o.ahead.abs() + r.depth, above: o.above.abs() + r.height,
+                }))
+            }
+            greatest
+        },
+    }
+}
+
+// Woodworth's path around the sphere, in seconds relative to its center.
+priv fn ear_delay(radius: f64, cosine: f64, angle: f64) -> f64 {
+    let turn = radius / SOUND_SPEED
+    if cosine >= 0.0 { -turn * cosine } else { turn * (angle - std.f64.PI * 0.5) }
+}
+
+// Sum the sphere series for each frequency, remove the analytic delay, and keep
+// the first millisecond of the inverse transform. The Hankel functions use their
+// upward recurrence, whose growing part dominates past the turning point.
+priv fn sphere_responses(rate: f64, radius: f64, taps: u64, lead: u64) -> Option<Vec<f64>> {
+    let size = 256u32
+    while size.to_f64() < rate / 47.0 { size *= 2 }
+    let .Some(fft) = RealFft.prepare(size) else { return .None }
+    let bins = fft.bins()
+    let spectra = Vec.filled(EAR_ROWS * bins, Bin { re: 0.0, im: 0.0 })
+    let cosines = Vec.filled(EAR_ROWS, 0.0f64)
+    for row in 0..EAR_ROWS {
+        cosines[row] = std.f64.cos(row_angle(row))
+        spectra[row * bins].re = 1.0
+    }
+    let legendre = Vec.filled(EAR_ROWS, 0.0f64)
+    let previous = Vec.filled(EAR_ROWS, 0.0f64)
+    for k in 1..bins {
+        let hz = k.to_f64() * rate / size.to_f64()
+        let x = std.f64.TAU * hz * radius / SOUND_SPEED
+        let sine = std.f64.sin(x)
+        let cosine = std.f64.cos(x)
+        // h = j - i y, the outgoing wave under exp(+i w t).
+        let h = Bin { re: sine / x, im: cosine / x }
+        let after = Bin { re: sine / (x * x) - cosine / x, im: cosine / (x * x) + sine / x }
+        for row in 0..EAR_ROWS {
+            legendre[row] = 1.0
+            previous[row] = 0.0
+        }
+        let terms = (x + 12.0 * std.f64.cbrt(x) + 20.0).to_u64()
+        let slope = Bin { re: -after.re, im: -after.im }
+        for n in 0..terms {
+            let order = n.to_f64()
+            // i^(n-1) (2n+1) / (h'_n x^2)
+            let size_squared = slope.re * slope.re + slope.im * slope.im
+            let scale = (2.0 * order + 1.0) / (size_squared * x * x)
+            let inverse = Bin { re: slope.re * scale, im: -slope.im * scale }
+            let term = match n % 4 {
+                0 => Bin { re: inverse.im, im: -inverse.re },
+                1 => inverse,
+                2 => Bin { re: -inverse.im, im: inverse.re },
+                _ => Bin { re: -inverse.re, im: -inverse.im },
+            }
+            for row in 0..EAR_ROWS {
+                let p = legendre[row]
+                spectra[row * bins + k].re += term.re * p
+                spectra[row * bins + k].im += term.im * p
+                legendre[row] = ((2.0 * order + 1.0) * cosines[row] * p - order * previous[row]) / (order + 1.0)
+                previous[row] = p
+            }
+            // slope_(n+1) = h_n - (n+2)/x h_(n+1)
+            let ratio = (order + 2.0) / x
+            slope = Bin { re: h.re - ratio * after.re, im: h.im - ratio * after.im }
+            let rise = (2.0 * order + 3.0) / x
+            let following = Bin { re: rise * after.re - h.re, im: rise * after.im - h.im }
+            h = after
+            after = following
+        }
+    }
+    let responses = Vec.filled(EAR_ROWS * taps, 0.0f64)
+    let line = Vec.filled(bins, Bin { re: 0.0, im: 0.0 })
+    let time = Vec.filled(size.to_u64(), 0.0f64)
+    for row in 0..EAR_ROWS {
+        let advance = ear_delay(radius, cosines[row], row_angle(row)) - lead.to_f64() / rate
+        for k in 0..bins {
+            let phase = std.f64.TAU * k.to_f64() * rate / size.to_f64() * advance
+            let c = std.f64.cos(phase)
+            let s = std.f64.sin(phase)
+            let value = spectra[row * bins + k]
+            line[k] = Bin { re: value.re * c - value.im * s, im: value.re * s + value.im * c }
+        }
+        if !fft.inverse(line, mut time) { return .None }
+        for i in 0..taps { responses[row * taps + i] = time[i] }
+    }
+    .Some(move responses)
+}
+
+priv fn row_angle(row: u64) -> f64 { std.f64.PI * row.to_f64() / (EAR_ROWS - 1).to_f64() }
+
+priv fn ear_target(b: Binaural, image: Image, source: Position, side: f64) -> EarTarget {
+    let p = Position {
+        right: image.mirror.right * source.right + image.offset.right,
+        ahead: image.mirror.ahead * source.ahead + image.offset.ahead,
+        above: image.mirror.above * source.above + image.offset.above,
+    }
+    let distance = length(p)
+    let cosine = if distance > 0.0 { std.num.max(-1.0, std.num.min(1.0, side * p.right / distance)) } else { 0.0 }
+    let angle = std.f64.acos(cosine)
+    let path = std.num.max(distance, 2.0 * b.head_radius)
+    EarTarget {
+        delay: EAR_RADIUS.to_f64() + b.rate * (path / SOUND_SPEED + ear_delay(b.head_radius, cosine, angle)),
+        row: angle / std.f64.PI * (EAR_ROWS - 1).to_f64(), gain: image.gain / path,
+    }
+}
+
+priv fn Binaural.aim(mut b: Binaural, source: Position) {
+    for i in 0..b.images.len() {
+        for ear in 0u64..2 {
+            let target = ear_target(b, b.images[i], source, if ear == 0 { -1.0 } else { 1.0 })
+            let path = 2 * i + ear
+            b.ears[path].now = b.ears[path].next
+            b.ears[path].next = target
+        }
+    }
+}
+
+// Aim twice so both ends of the first control interval hold the position.
+priv fn Binaural.settle(mut b: Binaural) {
+    b.aim(b.from)
+    b.aim(b.from)
+}
+
+/// Travel in a straight line to a new position over the given time. Delay and
+/// direction move together, so a fast move shifts pitch as real motion does.
+/// Reject a position outside the prepared space and keep the current path.
+pub fn Binaural.move_to(mut b: Binaural, position: Position, seconds: f64) -> bool {
+    if !(seconds >= 0.0 && seconds <= 3600.0) || !inside(b.space, position) { return false }
+    b.from = b.position()
+    b.to = position
+    b.moved = 0
+    b.move_frames = std.f64.round(seconds * b.rate).to_u64()
+    true
+}
+
+/// The point the source has reached along its current path.
+pub fn Binaural.position(b: Binaural) -> Position {
+    if b.moved >= b.move_frames { return b.to }
+    between(b.from, b.to, b.moved.to_f64() / b.move_frames.to_f64())
+}
+
+priv fn Binaural.tap(b: Binaural, delay: f64) -> f64 {
+    let n = b.ring.len()
+    let whole = std.f64.ceil(delay)
+    let place = (whole - delay) * EAR_PHASES.to_f64()
+    let phase = std.num.min(place.to_u64(), EAR_PHASES - 1)
+    let mix = place - phase.to_f64()
+    let width = 2 * EAR_RADIUS
+    let row = phase * width
+    // The ring head is one past the newest sample.
+    let at = (b.head + 2 * n - whole.to_u64() - EAR_RADIUS) % n
+    let sum = 0.0
+    for i in 0..width {
+        let a = b.kernel[row + i]
+        sum += (a + mix * (b.kernel[row + width + i] - a)) * b.ring[at]
+        at += 1
+        if at == n { at = 0 }
+    }
+    sum
+}
+
+priv fn Binaural.render_ear(mut b: Binaural, index: u64, t: f64) -> f64 {
+    let now = b.ears[index].now
+    let next = b.ears[index].next
+    let x = b.tap(now.delay + t * (next.delay - now.delay))
+    b.ears[index].history[b.slot] = x * (now.gain + t * (next.gain - now.gain))
+    let place = now.row + t * (next.row - now.row)
+    let row = std.num.min(place.to_u64(), EAR_ROWS - 2)
+    let mix = place - row.to_f64()
+    let first = row * b.taps
+    let second = first + b.taps
+    let sum = 0.0
+    let at = b.slot
+    for i in 0..b.taps {
+        let a = b.responses[first + i]
+        sum += (a + mix * (b.responses[second + i] - a)) * b.ears[index].history[at]
+        at = if at == 0 { b.taps - 1 } else { at - 1 }
+    }
+    sum
+}
+
+/// Render the prefix fitting both buffers.
+pub fn Binaural.process(mut b: Binaural, input: [f64], mut output: [Frame]) -> u64 {
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n {
+        if b.step == CONTROL_FRAMES {
+            b.step = 0
+            b.moved = std.num.min(b.moved + CONTROL_FRAMES, b.move_frames)
+            b.aim(b.position())
+        }
+        b.ring[b.head] = input[i]
+        b.head += 1
+        if b.head == b.ring.len() { b.head = 0 }
+        let t = b.step.to_f64() / CONTROL_FRAMES.to_f64()
+        let y = Frame.zero()
+        for path in 0..b.images.len() {
+            y.left += b.render_ear(2 * path, t)
+            y.right += b.render_ear(2 * path + 1, t)
+        }
+        b.slot += 1
+        if b.slot == b.taps { b.slot = 0 }
+        b.step += 1
+        output[i] = y
+    }
+    n
+}
+
+pub fn Binaural.reset(mut b: Binaural) {
+    for i in 0..b.ring.len() { b.ring[i] = 0.0 }
+    for i in 0..b.ears.len() {
+        for j in 0..b.taps { b.ears[i].history[j] = 0.0 }
+    }
+    b.head = 0
+    b.slot = 0
+    b.step = 0
+    b.from = b.initial
+    b.to = b.initial
+    b.move_frames = 0
+    b.moved = 0
+    b.settle()
+}
+
+/// Frames added beyond each path's travel time from source to ear.
+pub fn Binaural.latency_frames(b: Binaural) -> u64 { EAR_RADIUS + b.lead }
+
+pub fn Binaural.tail(b: Binaural) -> Tail { .Finite(b.ring.len() + b.taps) }

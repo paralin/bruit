@@ -44,3 +44,34 @@ test "reverb pre-delay, width, decay and freeze survive reset and block changes"
     assert half[127].left == half[127].right
     assert half[127].left.abs() < 1.0e-6
 }
+
+test "reverb decays at the configured rate in each band" {
+    let .Some(r) = Reverb.prepare(48000, ReverbConfig { size: 1.0, low_decay_seconds: 1.2, high_decay_seconds: 0.4,
+        width: 1.0, pre_delay_seconds: 0.0, mix: 1.0 }) else {
+        assert false
+        return
+    }
+    let input = Vec.filled(48000, Frame.zero())
+    input[0] = Frame { left: 1.0, right: 1.0 }
+    let output = Vec.filled(48000, Frame.zero())
+    assert room_block(mut r, input, mut output) == 48000
+    for band in [(200.0f64, 1.2f64, 9600u64), (12000.0, 0.4, 4800)] {
+        let (hz, seconds, span) = band
+        let .Some(filter) = Filter.biquad(48000, hz, 0.7, .BandPass) else {
+            assert false
+            return
+        }
+        let filtered = Vec.filled(48000, Frame.zero())
+        assert filter.process(output, mut filtered) == 48000
+        let energy = [0.0f64, 0.0]
+        for part in 0u64..2 {
+            for i in 0..span {
+                let x = filtered[4800 + part * span + i].left
+                energy[part] += x * x
+            }
+        }
+        // Energy falls 60 dB over the configured time.
+        let measured = 6.0 * span.to_f64() / 48000.0 / std.f64.log10(energy[0] / energy[1])
+        assert (measured / seconds - 1.0).abs() < 0.15
+    }
+}
