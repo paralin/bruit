@@ -1,0 +1,46 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn room_block(mut r: Reverb, input: [Frame], mut output: [Frame]) -> u64 {
+    r.process(input, mut output)
+}
+
+test "reverb pre-delay, width, decay and freeze survive reset and block changes" {
+    let config = ReverbConfig { size: 1.0, low_decay_seconds: 0.24, high_decay_seconds: 0.10,
+        width: 1.0, pre_delay_seconds: 0.015, mix: 1.0 }
+    let .Some(r) = Reverb.prepare(1000, config) else {
+        assert false
+        return
+    }
+    let stimulus = Vec.filled(256, Frame.zero())
+    stimulus[0] = Frame { left: 1.0, right: 1.0 }
+    let dry_tail = Vec.filled(256, Frame.zero())
+    assert room_block(mut r, stimulus, mut dry_tail) == 256
+    for i in 0..45 { assert dry_tail[i].left == 0.0 && dry_tail[i].right == 0.0 }
+    assert dry_tail[45].left > 0.0
+    assert dry_tail[52].left != dry_tail[52].right
+    r.reset()
+    let half = Vec.filled(128, Frame.zero())
+    let block = Vec.filled(128, Frame.zero())
+    block[0] = stimulus[0]
+    assert room_block(mut r, block, mut half) == 128
+    for i in 0..128 {
+        assert half[i].left.to_bits() == dry_tail[i].left.to_bits()
+        assert half[i].right.to_bits() == dry_tail[i].right.to_bits()
+    }
+    block[0] = Frame.zero()
+    r.freeze(true)
+    let frozen_energy = 0.0f64
+    for pass in 0..24 {
+        assert room_block(mut r, block, mut half) == 128
+        if pass == 23 {
+            for i in 0..128 { frozen_energy += half[i].left * half[i].left }
+        }
+    }
+    assert frozen_energy > 1.0e-8 && frozen_energy < 2.0
+    r.freeze(false)
+    assert r.set_width(0.0)
+    for pass in 0..10 { assert room_block(mut r, block, mut half) == 128 }
+    assert half[127].left == half[127].right
+    assert half[127].left.abs() < 1.0e-6
+}

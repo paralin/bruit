@@ -1,0 +1,131 @@
+namespace bruit
+
+@derive(Copy)
+pub struct ReverbConfig {
+    pub size: f64,
+    pub low_decay_seconds: f64,
+    pub high_decay_seconds: f64,
+    pub width: f64,
+    pub pre_delay_seconds: f64,
+    pub mix: f64,
+}
+
+priv struct ReverberatorLine {
+    ring: DelayRing,
+    length: f64,
+    low_gain: f64,
+    high_gain: f64,
+    low: Frame,
+}
+
+pub struct Reverb {
+    lines: Vec<ReverberatorLine>,
+    pre: DelayRing,
+    pre_delay: f64,
+    crossover: f64,
+    width: Slew,
+    mix: Slew,
+    freeze: Slew,
+}
+
+priv fn frame_add(a: Frame, b: Frame) -> Frame { Frame { left: a.left + b.left, right: a.right + b.right } }
+priv fn frame_sub(a: Frame, b: Frame) -> Frame { Frame { left: a.left - b.left, right: a.right - b.right } }
+priv fn frame_scale(a: Frame, x: f64) -> Frame { Frame { left: a.left * x, right: a.right * x } }
+
+/// A four-line feedback delay network using the orthogonal scattering
+/// matrix and decay-per-line relationship described by Jot and Chaigne,
+/// "Digital Delay Networks for Designing Artificial Reverberators" (1991).
+/// Size scales the line lengths. The decay parameters set RT60 below and
+/// above a 2 kHz crossover, limited to one quarter of the sample rate.
+pub fn Reverb.prepare(rate: u32, config: ReverbConfig) -> Option<Reverb> {
+    if rate == 0 || !(config.size >= 0.1 && config.size <= 8.0)
+        || !(config.low_decay_seconds > 0.0 && std.f64.is_finite(config.low_decay_seconds))
+        || !(config.high_decay_seconds > 0.0 && std.f64.is_finite(config.high_decay_seconds))
+        || !(config.pre_delay_seconds >= 0.0 && config.pre_delay_seconds <= 4.0)
+        || !(config.width >= 0.0 && config.width <= 2.0) || !valid_mix(config.mix) { return .None }
+    let hz = rate.to_f64()
+    let pre = std.f64.round(config.pre_delay_seconds * hz)
+    let lines = Vec.with_capacity<ReverberatorLine>(4)
+    for seconds in [0.0297f64, 0.0371, 0.0411, 0.0437] {
+        let length = std.num.max(1.0, std.f64.round(seconds * config.size * hz))
+        let elapsed = length / hz
+        lines.push(ReverberatorLine {
+            ring: delay_ring(length.to_u64() + 2), length: length,
+            low_gain: std.f64.pow(0.001, elapsed / config.low_decay_seconds),
+            high_gain: std.f64.pow(0.001, elapsed / config.high_decay_seconds),
+            low: Frame.zero(),
+        })
+    }
+    let .Some(width) = Slew.prepare(config.width, 0.005) else { return .None }
+    let .Some(mix) = Slew.prepare(config.mix, 0.005) else { return .None }
+    let .Some(freeze) = Slew.prepare(0.0, 0.01) else { return .None }
+    .Some(Reverb {
+        lines: move lines, pre: delay_ring(pre.to_u64() + 2), pre_delay: pre,
+        crossover: std.f64.exp(-std.f64.TAU * std.num.min(2000.0, hz * 0.25) / hz),
+        width: width, mix: mix, freeze: freeze,
+    })
+}
+
+pub fn Reverb.set_width(mut r: Reverb, width: f64) -> bool {
+    width >= 0.0 && width <= 2.0 && r.width.retarget(width)
+}
+
+pub fn Reverb.set_mix(mut r: Reverb, mix: f64) -> bool { valid_mix(mix) && r.mix.retarget(mix) }
+
+/// Fade input to zero and remove feedback damping while preserving the tail.
+pub fn Reverb.freeze(mut r: Reverb, enabled: bool) {
+    let _ = r.freeze.retarget(if enabled { 1.0 } else { 0.0 })
+}
+
+priv fn diffuse_line(mut line: ReverberatorLine, read: Frame, memory: f64, freeze: f64) -> Frame {
+    line.low.left = envelope(line.low.left, read.left, memory)
+    line.low.right = envelope(line.low.right, read.right, memory)
+    let damped = frame_add(frame_scale(line.low, line.low_gain), frame_scale(frame_sub(read, line.low), line.high_gain))
+    mix_frame(damped, read, freeze)
+}
+
+priv fn reverb_step(mut r: Reverb, x: Frame) -> Frame {
+    let predelayed = if r.pre_delay == 0.0 { x } else { delay_tap(r.pre, r.pre_delay) }
+    delay_write(mut r.pre, x)
+    let freeze = r.freeze.sample()
+    let direct = frame_scale(predelayed, (1.0 - freeze) * 0.5)
+    let taps = [Frame.zero(), Frame.zero(), Frame.zero(), Frame.zero()]
+    let damped = [Frame.zero(), Frame.zero(), Frame.zero(), Frame.zero()]
+    for i in 0..4 {
+        taps[i] = delay_tap(r.lines[i].ring, r.lines[i].length)
+        damped[i] = diffuse_line(mut r.lines[i], taps[i], r.crossover, freeze)
+    }
+    let sum_one = frame_add(damped[0], damped[1])
+    let sum_two = frame_add(damped[2], damped[3])
+    let diff_one = frame_sub(damped[0], damped[1])
+    let diff_two = frame_sub(damped[2], damped[3])
+    delay_write(mut r.lines[0].ring, frame_add(direct, frame_scale(frame_add(sum_one, sum_two), 0.5)))
+    delay_write(mut r.lines[1].ring, frame_add(direct, frame_scale(frame_add(diff_one, diff_two), 0.5)))
+    delay_write(mut r.lines[2].ring, frame_add(direct, frame_scale(frame_sub(sum_one, sum_two), 0.5)))
+    delay_write(mut r.lines[3].ring, frame_add(direct, frame_scale(frame_sub(diff_one, diff_two), 0.5)))
+    let wet_l = 0.5 * (taps[0].left + taps[1].left + taps[2].left + taps[3].left)
+    let wet_r = 0.5 * (taps[0].right - taps[1].right + taps[2].right - taps[3].right)
+    let mid = (wet_l + wet_r) * 0.5
+    let side = (wet_l - wet_r) * 0.5 * r.width.sample()
+    mix_frame(x, Frame { left: mid + side, right: mid - side }, r.mix.sample())
+}
+
+pub fn Reverb.process(mut r: Reverb, input: [Frame], mut output: [Frame]) -> u64 {
+    let n = std.num.min(input.len(), output.len())
+    for i in 0..n { output[i] = reverb_step(mut r, input[i]) }
+    n
+}
+
+pub fn Reverb.reset(mut r: Reverb) {
+    for i in 0..r.lines.len() {
+        clear_delay(mut r.lines[i].ring)
+        r.lines[i].low = Frame.zero()
+    }
+    clear_delay(mut r.pre)
+    r.width.reset()
+    r.mix.reset()
+    r.freeze.reset()
+}
+
+pub fn Reverb.latency_frames(r: Reverb) -> u64 { 0 }
+pub fn Reverb.tail(r: Reverb) -> Tail { .Infinite }
