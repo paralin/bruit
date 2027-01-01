@@ -1,0 +1,118 @@
+namespace bruit
+
+/// Rates to search, in beats a minute. Each harmonic adds its strength times its
+/// weight, so the two lists are equally long.
+pub struct BeatSearch {
+    pub slowest: f64,
+    pub fastest: f64,
+    pub step: f64,
+    pub harmonics: Vec<f64>,
+    pub weights: Vec<f64>,
+}
+
+/// The beat rate whose harmonics gather the most of an onset curve sampled at
+/// `curve_rate` hertz. A parabola places the answer between steps. Padding the
+/// transform to eight times the curve keeps its lines smooth enough to read
+/// between bins.
+pub fn find_beat_rate(curve: [f64], curve_rate: f64, search: BeatSearch) -> Option<f64> {
+    if curve.len() < 2 || !(curve_rate > 0.0) || !(search.step > 0.0) || !(search.slowest > 0.0) || !(search.fastest > search.slowest)
+        || search.harmonics.len() == 0 || search.harmonics.len() != search.weights.len() { return .None }
+    let .Some(size) = transform_size(std.num.max(8 * curve.len(), 131072u64)) else { return .None }
+    let .Some(fft) = RealFft.prepare(size) else { return .None }
+    let mean = 0.0
+    for i in 0..curve.len() { mean += curve[i] / curve.len().to_f64() }
+    let padded = Vec.filled(size.to_u64(), 0.0f64)
+    for i in 0..curve.len() { padded[i] = curve[i] - mean }
+    let spectrum = Vec.filled(fft.bins(), Bin { re: 0.0, im: 0.0 })
+    let _ = fft.forward(padded, mut spectrum)
+    let scores = Vec.filled(std.f64.ceil((search.fastest - search.slowest) / search.step).to_u64(), 0.0f64)
+    for i in 0..scores.len() {
+        let bin = (search.slowest + i.to_f64() * search.step) / 60.0 * size.to_f64() / curve_rate
+        for h in 0..search.harmonics.len() {
+            let place = bin * search.harmonics[h]
+            let k = std.f64.floor(place).to_u64()
+            if k + 1 < spectrum.len() {
+                let low = std.f64.sqrt(bin_power(spectrum[k]))
+                let high = std.f64.sqrt(bin_power(spectrum[k + 1]))
+                scores[i] += search.weights[h] * (low + (place - k.to_f64()) * (high - low))
+            }
+        }
+    }
+    .Some(search.slowest + search.step * peak_place(scores))
+}
+
+/// The mean of an onset curve at each place in the beat, lightly smoothed. Point
+/// `i` of the curve sits at `i + offset` samples.
+pub fn fold_beats(curve: [f64], curve_rate: f64, beats_per_second: f64, offset: f64, places: u64) -> Vec<f64> {
+    let totals = Vec.filled(places, 0.0f64)
+    let counts = Vec.filled(places, 0.0f64)
+    let smooth = Vec.filled(places, 0.0f64)
+    if places == 0 || !(curve_rate > 0.0) || !(beats_per_second > 0.0) { return move smooth }
+    for i in 0..curve.len() {
+        let beats = (i.to_f64() + offset) / curve_rate * beats_per_second
+        let k = ((beats - std.f64.floor(beats)) * places.to_f64()).to_u64() % places
+        totals[k] += curve[i]
+        counts[k] += 1.0
+    }
+    for k in 0..places { totals[k] /= std.num.max(counts[k], 1.0) }
+    for k in 0..places { smooth[k] = 0.25 * totals[(k + places - 1) % places] + 0.5 * totals[k] + 0.25 * totals[(k + 1) % places] }
+    move smooth
+}
+
+/// How much louder each frame is than the last, averaged in decibels over 128
+/// mel bands: Dixon, "Onset Detection Revisited" (2006), on Slaney's mel scale.
+/// Frame `k` is centered on sample `k * hop`. The size must be a power of two.
+pub fn onset_strength(rate: u32, input: [f64], size: u32, hop: u64) -> Option<Vec<f64>> {
+    if rate == 0 || hop == 0 || size < 2 { return .None }
+    let .Some(fft) = RealFft.prepare(size) else { return .None }
+    let n = size.to_u64()
+    let window = hann(n)
+    let time = Vec.filled(n, 0.0f64)
+    let spectrum = Vec.filled(fft.bins(), Bin { re: 0.0, im: 0.0 })
+    let edges = Vec.filled(MEL_BANDS + 2, 0.0f64)
+    let top = hz_to_mel(rate.to_f64() * 0.5)
+    for i in 0..edges.len() { edges[i] = mel_to_hz(top * i.to_f64() / (MEL_BANDS + 1).to_f64()) * n.to_f64() / rate.to_f64() }
+    let levels = Vec.filled((input.len() / hop + 1) * MEL_BANDS, 0.0f64)
+    let loudest = -100.0
+    for frame in 0..(input.len() / hop + 1) {
+        for i in 0..n {
+            let at = frame * hop + i
+            time[i] = if at < n / 2 || at - n / 2 >= input.len() { 0.0 } else { window[i] * input[at - n / 2] }
+        }
+        let _ = fft.forward(time, mut spectrum)
+        for band in 0..MEL_BANDS {
+            let (low, middle, high) = (edges[band], edges[band + 1], edges[band + 2])
+            let power = 0.0
+            let last = std.num.min(std.f64.floor(high).to_u64(), spectrum.len() - 1)
+            for k in std.f64.ceil(low).to_u64()..(last + 1) {
+                let x = k.to_f64()
+                let weight = std.num.max(0.0, std.num.min((x - low) / (middle - low), (high - x) / (high - middle)))
+                power += weight * bin_power(spectrum[k])
+            }
+            let scale = 2.0 * n.to_f64() / (rate.to_f64() * (high - low))
+            let db = 10.0 * std.f64.log10(std.num.max(1.0e-10, scale * power))
+            levels[frame * MEL_BANDS + band] = db
+            loudest = std.num.max(loudest, db)
+        }
+    }
+    let strength = Vec.filled(input.len() / hop + 1, 0.0f64)
+    for frame in 1..strength.len() {
+        for band in 0..MEL_BANDS {
+            let now = std.num.max(levels[frame * MEL_BANDS + band], loudest - 80.0)
+            let before = std.num.max(levels[(frame - 1) * MEL_BANDS + band], loudest - 80.0)
+            strength[frame] += std.num.max(0.0, now - before) / MEL_BANDS.to_f64()
+        }
+    }
+    .Some(move strength)
+}
+
+priv const MEL_BANDS: u64 = 128
+
+// Slaney's scale is straight below 1 kHz and logarithmic above.
+priv fn hz_to_mel(hz: f64) -> f64 {
+    if hz < 1000.0 { hz * 0.015 } else { 15.0 + std.f64.ln(hz / 1000.0) * 27.0 / std.f64.ln(6.4) }
+}
+
+priv fn mel_to_hz(mel: f64) -> f64 {
+    if mel < 15.0 { mel / 0.015 } else { 1000.0 * std.f64.exp((mel - 15.0) * std.f64.ln(6.4) / 27.0) }
+}

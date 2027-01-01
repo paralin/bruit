@@ -1,0 +1,74 @@
+namespace bruit
+
+/// The power of each pitch class from C to B, given the power of each bin of a
+/// transform of `size` samples. Each bin from `low` to `high` hertz counts toward
+/// its nearest note, with A at 440 Hz.
+pub fn pitch_classes(rate: u32, size: u32, power: [f64], low: f64, high: f64) -> Vec<f64> {
+    let classes = Vec.filled(12u64, 0.0f64)
+    if rate == 0 || size == 0 { return move classes }
+    for k in 1..power.len() {
+        let hz = k.to_f64() * rate.to_f64() / size.to_f64()
+        if hz >= low && hz <= high {
+            let note = std.f64.floor(69.5 + 12.0 * std.f64.log2(hz / 440.0)).to_i64()
+            classes[wrap_index(note, 12)] += power[k]
+        }
+    }
+    move classes
+}
+
+/// How far a recording is tuned from A at 440 Hz, in cents from -50 to 50. The
+/// strongest spectral peaks vote for their distance from the nearest note, and a
+/// parabola reads the winner. Returns zero when nothing is pitched. The size must
+/// be a power of two.
+pub fn find_tuning(rate: u32, input: [f64], size: u32, hop: u64) -> Option<f64> {
+    if rate == 0 || hop == 0 || size < 8 { return .None }
+    let .Some(fft) = RealFft.prepare(size) else { return .None }
+    let n = size.to_u64()
+    let window = hann(n)
+    let time = Vec.filled(n, 0.0f64)
+    let spectrum = Vec.filled(fft.bins(), Bin { re: 0.0, im: 0.0 })
+    let levels = Vec.filled(fft.bins(), 0.0f64)
+    let hz_step = rate.to_f64() / n.to_f64()
+    let first = std.num.max(1u64, std.f64.ceil(150.0 / hz_step).to_u64())
+    let last = std.num.min(levels.len() - 1, std.f64.ceil(4000.0 / hz_step).to_u64())
+    let peaks = Vec.new<Partial>()
+    let start = 0u64
+    while start + n <= input.len() {
+        for i in 0..n { time[i] = window[i] * input[start + i] }
+        let _ = fft.forward(time, mut spectrum)
+        let most = 0.0
+        for k in 0..levels.len() {
+            levels[k] = std.f64.sqrt(bin_power(spectrum[k]))
+            most = std.num.max(most, levels[k])
+        }
+        for k in first..last {
+            if levels[k] > 0.1 * most && levels[k] > levels[k - 1] && levels[k] >= levels[k + 1] {
+                let offset = peak_offset(levels, k)
+                peaks.push(Partial { hz: (k.to_f64() + offset) * hz_step, level: levels[k] - 0.25 * (levels[k - 1] - levels[k + 1]) * offset })
+            }
+        }
+        start += hop
+    }
+    if peaks.len() == 0 { return .Some(0.0) }
+    let sorted = Vec.filled(peaks.len(), 0.0f64)
+    for i in 0..peaks.len() { sorted[i] = peaks[i].level }
+    std.slice.sort_f64(mut sorted)
+    let votes = Vec.filled(100u64, 0.0f64)
+    for i in 0..peaks.len() {
+        if peaks[i].level >= sorted[sorted.len() / 2] {
+            let notes = 12.0 * std.f64.log2(peaks[i].hz / 440.0) + 0.5
+            votes[((notes - std.f64.floor(notes)) * 100.0).to_u64() % 100] += 1.0
+        }
+    }
+    // Tuning wraps, so smooth across the ends before reading the winner.
+    let smooth = Vec.filled(102u64, 0.0f64)
+    for i in 0..smooth.len() { smooth[i] = votes[(i + 98) % 100] + 2.0 * votes[(i + 99) % 100] + votes[i % 100] }
+    let cents = peak_place(smooth) - 50.5
+    .Some(if cents >= 50.0 { cents - 100.0 } else if cents < -50.0 { cents + 100.0 } else { cents })
+}
+
+@derive(Copy)
+priv struct Partial {
+    hz: f64,
+    level: f64,
+}

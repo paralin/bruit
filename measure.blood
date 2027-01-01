@@ -1,0 +1,118 @@
+namespace bruit
+
+/// Power and cross-power of a stereo signal, averaged over windows. Density per
+/// hertz, with the negative frequencies folded in.
+pub struct StereoSpectrum {
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+    /// The left channel conjugated times the right.
+    pub cross: Vec<Bin>,
+}
+
+/// Average half-overlapped Hann windows with their means removed: Welch, "The
+/// Use of Fast Fourier Transform for the Estimation of Power Spectra" (1967).
+/// Input shorter than one window is padded with silence. The size must be a
+/// power of two above one.
+pub fn StereoSpectrum.measure(rate: u32, size: u32, input: [Frame]) -> Option<StereoSpectrum> {
+    if rate == 0 || size < 2 || input.len() == 0 { return .None }
+    let .Some(fft) = RealFft.prepare(size) else { return .None }
+    let n = size.to_u64()
+    let bins = fft.bins()
+    let zero = Bin { re: 0.0, im: 0.0 }
+    let window = hann(n)
+    let left = Vec.filled(n, 0.0f64)
+    let right = Vec.filled(n, 0.0f64)
+    let spectrum_left = Vec.filled(bins, zero)
+    let spectrum_right = Vec.filled(bins, zero)
+    let result = StereoSpectrum { left: Vec.filled(bins, 0.0f64), right: Vec.filled(bins, 0.0f64), cross: Vec.filled(bins, zero) }
+    let count = if input.len() < n { 1u64 } else { (input.len() - n) / (n / 2) + 1 }
+    for block in 0..count {
+        let start = block * (n / 2)
+        let used = std.num.min(n, input.len() - start)
+        let mean = Frame.zero()
+        for i in 0..used { mean = frame_add(mean, input[start + i]) }
+        mean = frame_scale(mean, 1.0 / used.to_f64())
+        for i in 0..n {
+            let x = if i < used { frame_sub(input[start + i], mean) } else { Frame.zero() }
+            left[i] = window[i] * x.left
+            right[i] = window[i] * x.right
+        }
+        let _ = fft.forward_pair(left, right, mut spectrum_left, mut spectrum_right)
+        for k in 0..bins {
+            let a = spectrum_left[k]
+            let b = spectrum_right[k]
+            result.left[k] += bin_power(a)
+            result.right[k] += bin_power(b)
+            result.cross[k] = Bin { re: result.cross[k].re + a.re * b.re + a.im * b.im, im: result.cross[k].im + a.re * b.im - a.im * b.re }
+        }
+    }
+    let energy = 0.0
+    for i in 0..n { energy += window[i] * window[i] }
+    for k in 0..bins {
+        let sides = if k == 0 || k + 1 == bins { 1.0 } else { 2.0 }
+        let scale = sides / (count.to_f64() * energy * rate.to_f64())
+        result.left[k] *= scale
+        result.right[k] *= scale
+        result.cross[k] = Bin { re: result.cross[k].re * scale, im: result.cross[k].im * scale }
+    }
+    .Some(move result)
+}
+
+/// Correlate two signals at every lag up to `reach` samples either way. The
+/// middle value is lag zero, and a peak after it means `a` runs late.
+pub fn correlate(a: [f64], b: [f64], reach: u64) -> Option<Vec<f64>> {
+    let longest = std.num.max(a.len(), b.len())
+    let .Some(size) = transform_size(longest + reach) else { return .None }
+    let .Some(fft) = RealFft.prepare(size) else { return .None }
+    let n = size.to_u64()
+    let zero = Bin { re: 0.0, im: 0.0 }
+    let first = Vec.filled(n, 0.0f64)
+    let second = Vec.filled(n, 0.0f64)
+    for i in 0..a.len() { first[i] = a[i] }
+    for i in 0..b.len() { second[i] = b[i] }
+    let left = Vec.filled(fft.bins(), zero)
+    let right = Vec.filled(fft.bins(), zero)
+    let _ = fft.forward_pair(first, second, mut left, mut right)
+    for k in 0..left.len() {
+        let x = left[k]
+        let y = right[k]
+        left[k] = Bin { re: x.re * y.re + x.im * y.im, im: x.im * y.re - x.re * y.im }
+    }
+    let _ = fft.inverse(left, mut first)
+    let lags = Vec.filled(2 * reach + 1, 0.0f64)
+    for i in 0..lags.len() { lags[i] = first[(i + n - reach) % n] }
+    .Some(move lags)
+}
+
+/// Where the largest value sits, between samples: the vertex of the parabola
+/// through it and its neighbors.
+pub fn peak_place(values: [f64]) -> f64 {
+    let best = 0u64
+    for i in 1..values.len() { if values[i] > values[best] { best = i } }
+    best.to_f64() + peak_offset(values, best)
+}
+
+priv fn peak_offset(values: [f64], at: u64) -> f64 {
+    if at == 0 || at + 1 >= values.len() { return 0.0 }
+    let bend = values[at - 1] - 2.0 * values[at] + values[at + 1]
+    if bend.abs() < 1.0e-300 { 0.0 } else { 0.5 * (values[at - 1] - values[at + 1]) / bend }
+}
+
+/// The root-mean-square level of each whole block of `hop` samples.
+pub fn block_levels(input: [f64], hop: u64) -> Vec<f64> {
+    let levels = Vec.filled(if hop == 0 { 0 } else { input.len() / hop }, 0.0f64)
+    for k in 0..levels.len() {
+        let power = 0.0
+        for i in 0..hop { power += input[k * hop + i] * input[k * hop + i] }
+        levels[k] = std.f64.sqrt(power / hop.to_f64())
+    }
+    move levels
+}
+
+/// The smallest power of two that holds `length` samples.
+priv fn transform_size(length: u64) -> Option<u32> {
+    if length == 0 || length > 0x40000000u64 { return .None }
+    let size = 2u32
+    while size.to_u64() < length { size *= 2 }
+    .Some(size)
+}

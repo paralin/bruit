@@ -53,6 +53,9 @@ Features:
   stream with overlap-add.
 - **Reusable double-precision real FFT.** Radix-2 Cooley-Tukey forward and inverse real transforms
   with precomputed bit-reversal order, twiddle factors, and internal scratch.
+- **Measurements.** `StereoSpectrum` averages power and cross-power, `correlate` finds the lag between
+  two signals, `find_beat_rate` and `fold_beats` find tempo and beat phase, `onset_strength` marks
+  hits, and `pitch_classes` and `find_tuning` read key and tuning. These run offline and allocate.
 - **Streaming stereo resampler.** Blackman-windowed sinc conversion between any two positive
   integer sample rates, with `Standard` (64-tap) and `High` (192-tap) quality modes, exact
   rational phase tables for common ratios, and interpolated tables for the rest.

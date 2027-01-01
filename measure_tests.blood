@@ -1,0 +1,105 @@
+namespace bruit
+
+@budget(max_heap_allocs: 0)
+priv fn pair_transform(mut fft: RealFft, a: [f64], b: [f64], mut left: [Bin], mut right: [Bin]) -> bool {
+    fft.forward_pair(a, b, mut left, mut right)
+}
+
+test "a paired transform matches two single ones" {
+    for size in [1u32, 2u32, 256u32] {
+        let .Some(fft) = RealFft.prepare(size) else {
+            assert false
+            return
+        }
+        let n = size.to_u64()
+        let a = Vec.filled(n, 0.0f64)
+        let b = Vec.filled(n, 0.0f64)
+        for i in 0..n {
+            a[i] = std.f64.sin(i.to_f64() * 0.7) + 0.2
+            b[i] = std.f64.cos(i.to_f64() * i.to_f64() * 0.01) - 0.4
+        }
+        let zero = Bin { re: 0.0, im: 0.0 }
+        let left = Vec.filled(fft.bins(), zero)
+        let right = Vec.filled(fft.bins(), zero)
+        let single = Vec.filled(fft.bins(), zero)
+        assert pair_transform(mut fft, a, b, mut left, mut right)
+        assert fft.forward(a, mut single)
+        for k in 0..single.len() { assert (single[k].re - left[k].re).abs() + (single[k].im - left[k].im).abs() < 1.0e-10 }
+        assert fft.forward(b, mut single)
+        for k in 0..single.len() { assert (single[k].re - right[k].re).abs() + (single[k].im - right[k].im).abs() < 1.0e-10 }
+        let short = Vec.filled(n + 1, 0.0f64)
+        assert !fft.forward_pair(short, b, mut left, mut right)
+    }
+}
+
+test "a stereo spectrum reads the power and phase of a tone at any rate" {
+    for rate in [44100u32, 48000u32, 96000u32] {
+        // Eighteen whole cycles a window. The right channel is half as strong and a quarter cycle late.
+        let input = Vec.filled(20000u64, Frame.zero())
+        for i in 0..input.len() {
+            let angle = std.f64.TAU * 18.0 * i.to_f64() / 1024.0
+            input[i] = Frame { left: 3.0 + 0.8 * std.f64.cos(angle), right: 0.4 * std.f64.sin(angle) }
+        }
+        let .Some(s) = StereoSpectrum.measure(rate, 1024, input) else {
+            assert false
+            return
+        }
+        let width = rate.to_f64() / 1024.0
+        let left = 0.0
+        let right = 0.0
+        let cross_re = 0.0
+        let cross_im = 0.0
+        for k in 15..22 {
+            left += s.left[k] * width
+            right += s.right[k] * width
+            cross_re += s.cross[k].re * width
+            cross_im += s.cross[k].im * width
+        }
+        assert (left - 0.32).abs() < 1.0e-9
+        assert (right - 0.08).abs() < 1.0e-9
+        assert cross_re.abs() < 1.0e-9
+        assert (cross_im + 0.16).abs() < 1.0e-9
+        // Each window loses its own mean, so a steady offset leaves no line at zero.
+        assert s.left[0] < 1.0e-12
+    }
+    let short = Vec.filled(10u64, Frame { left: 1.0, right: -1.0 })
+    assert StereoSpectrum.measure(48000, 64, short) is .Some(_)
+    assert StereoSpectrum.measure(48000, 100, short) is .None
+    assert StereoSpectrum.measure(0, 64, short) is .None
+}
+
+test "correlation finds a late copy and its sign" {
+    let a = Vec.filled(900u64, 0.0f64)
+    let b = Vec.filled(900u64, 0.0f64)
+    let noise = NoiseVoice.prepare(4, 1)
+    noise.set_gate(true)
+    for i in 0..850u64 {
+        let x = noise.sample()
+        b[i] = x
+        a[i + 23] = -x
+    }
+    let .Some(lags) = correlate(a, b, 40) else {
+        assert false
+        return
+    }
+    assert lags.len() == 81
+    for lag in 0..81u64 {
+        let want = 0.0
+        for i in 0..900u64 {
+            let at = i.to_i64() + lag.to_i64() - 40
+            if at >= 0 && at < 900 { want += a[at.to_u64()] * b[i] }
+        }
+        assert (lags[lag] - want).abs() < 1.0e-9
+        lags[lag] = -lags[lag]
+    }
+    assert (peak_place(lags) - 63.0).abs() < 0.2
+}
+
+test "block levels are the level of each whole block" {
+    let input = [3.0f64, -3.0, 0.0, 4.0, 9.0]
+    let levels = block_levels(input, 2)
+    assert levels.len() == 2
+    assert (levels[0] - 3.0).abs() < 1.0e-12
+    assert (levels[1] - std.f64.sqrt(8.0)).abs() < 1.0e-12
+    assert block_levels(input, 0).len() == 0
+}

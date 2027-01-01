@@ -68,6 +68,22 @@ pub fn RealFft.forward(mut fft: RealFft, input: [f64], mut output: [Bin]) -> boo
     true
 }
 
+/// Transform two signals at the cost of one. Each output matches what `forward`
+/// returns for its own input.
+pub fn RealFft.forward_pair(mut fft: RealFft, first: [f64], second: [f64], mut first_bins: [Bin], mut second_bins: [Bin]) -> bool {
+    let n = fft.scratch.len()
+    if first.len() != n || second.len() != n || first_bins.len() != fft.bins() || second_bins.len() != fft.bins() { return false }
+    for i in 0..n { fft.scratch[fft.order[i]] = Bin { re: first[i], im: second[i] } }
+    fft.transform(false)
+    for k in 0..first_bins.len() {
+        let a = fft.scratch[k]
+        let b = fft.scratch[(n - k) % n]
+        first_bins[k] = Bin { re: 0.5 * (a.re + b.re), im: 0.5 * (a.im - b.im) }
+        second_bins[k] = Bin { re: 0.5 * (a.im + b.im), im: 0.5 * (b.re - a.re) }
+    }
+    true
+}
+
 /// Rebuild the negative bins by conjugation. Ignore imaginary DC and Nyquist
 /// values and apply 1/N normalization to the inverse.
 pub fn RealFft.inverse(mut fft: RealFft, input: [Bin], mut output: [f64]) -> bool {

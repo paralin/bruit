@@ -66,11 +66,21 @@ not smear drum hits.
 | Keep drum hits sharp | None |
 | Keep the character of a voice when shifting pitch | For speech only |
 
+## Fourth: measuring music
+
+These read a whole recording, so they may allocate.
+
+| Feature | Blood today |
+|---|---|
+| Averaged power and cross-power of both channels | None |
+| Lag between two signals | None |
+| Tempo, beat phase and onset strength | None |
+| Pitch classes and tuning | None |
+
 ## When something needs it
 
 - Read and write AIFF, Ogg Vorbis and MP3. FLAC is in Blood's `flac` package.
 - Read AAC and other formats through the system's decoder.
-- Beat and onset detection.
 - MIDI input.
 
 ## Not planned

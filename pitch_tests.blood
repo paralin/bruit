@@ -1,0 +1,44 @@
+namespace bruit
+
+priv fn chord(rate: u32, cents: f64) -> Vec<f64> {
+    let input = Vec.filled(rate.to_u64() * 3, 0.0f64)
+    for note in [0.0f64, 4.0, 7.0, 12.0] {
+        let hz = 261.6255653 * std.f64.pow(2.0, (note + cents / 100.0) / 12.0)
+        for i in 0..input.len() { input[i] += 0.2 * std.f64.sin(std.f64.TAU * hz * i.to_f64() / rate.to_f64()) }
+    }
+    move input
+}
+
+test "tuning is read to a few cents at any rate" {
+    for rate in [22050u32, 44100u32, 48000u32] {
+        for cents in [-38.0f64, -12.0, 0.0, 21.0, 44.0] {
+            let .Some(found) = find_tuning(rate, chord(rate, cents), 4096, 1024) else {
+                assert false
+                return
+            }
+            assert (found - cents).abs() < 4.0
+        }
+    }
+    let silence = Vec.filled(8192u64, 0.0f64)
+    let .Some(quiet) = find_tuning(48000, silence, 4096, 1024) else {
+        assert false
+        return
+    }
+    assert quiet == 0.0
+    assert find_tuning(48000, silence, 4095, 1024) is .None
+}
+
+test "pitch classes gather the notes of a chord" {
+    let frames = Vec.filled(65536u64, Frame.zero())
+    let input = chord(44100, 0.0)
+    for i in 0..frames.len() { frames[i] = Frame { left: input[i], right: 0.0 } }
+    let .Some(s) = StereoSpectrum.measure(44100, 8192, frames) else {
+        assert false
+        return
+    }
+    let classes = pitch_classes(44100, 8192, s.left, 65.0, 2200.0)
+    for k in 0..12u64 {
+        if k != 0 && k != 4 && k != 7 { assert classes[k] < 0.02 * classes[4] }
+    }
+    assert classes[0] > 1.8 * classes[7] && classes[0] < 2.2 * classes[7]
+}
