@@ -6,102 +6,625 @@ pub struct Bin {
     pub im: f64,
 }
 
+priv const SQRT1_2: f64 = 0.707106781186547524400844362104849039
+
 pub struct RealFft {
+    size: u64,
+    half: u64,
+    odd_half: bool,
+    // Digit-reversed block origins for fused radix-4 (len = half / 4) or radix-8 (len = half / 8).
     order: Vec<u64>,
-    twiddles: Vec<Bin>,
-    scratch: Vec<Bin>,
+    // Packed per-stage radix-4 twiddles: 12 f64s per 2-lane j-pair
+    // [w1r0, w1r1, w1i0, w1i1, w2r0, w2r1, w2i0, w2i1, w3r0, w3r1, w3i0, w3i1].
+    tw: Vec<f64>,
+    // Real-to-complex unpack/pack twiddles W_N^k for k = 0..half/2.
+    unpack_re: Vec<f64>,
+    unpack_im: Vec<f64>,
+    // Structure-of-arrays complex scratch of length `half` for SIMD radix-4 passes.
+    re: Vec<f64>,
+    im: Vec<f64>,
 }
 
-/// Prepare a radix-2 real transform and its reusable scratch. The radix-2
-/// factorization follows Cooley and Tukey, "An Algorithm for the Machine
-/// Calculation of Complex Fourier Series" (1965).
+priv fn rev_base4(v: u64, digits: u64) -> u64 {
+    let x = v
+    let out = 0u64
+    for _ in 0..digits {
+        out = (out << 2) | (x & 3u64)
+        x = x >> 2
+    }
+    out
+}
+
+/// Prepare a reusable real FFT and its scratch buffers. Uses half-size complex
+/// packing for real signals (Cooley, Lewis and Welch, 1970) with a fused
+/// radix-4 or radix-8 base stage and SIMD radix-4 stages (Cooley and Tukey, 1965).
 pub fn RealFft.prepare(size: u32) -> Option<RealFft> {
     if size == 0 || (size & (size - 1)) != 0 { return .None }
     let n = size.to_u64()
-    let order = Vec.filled(n, 0u64)
-    let twiddles = Vec.filled(n / 2, Bin { re: 0.0, im: 0.0 })
-    for i in 1..n {
-        order[i] = (order[i / 2] >> 1) | (if i % 2 == 1 { n / 2 } else { 0 })
+    if n < 8 {
+        return .Some(RealFft {
+            size: n, half: n / 2, odd_half: false,
+            order: Vec.new<u64>(),
+            tw: Vec.new<f64>(),
+            unpack_re: Vec.new<f64>(), unpack_im: Vec.new<f64>(),
+            re: Vec.new<f64>(), im: Vec.new<f64>(),
+        })
     }
-    for i in 0..twiddles.len() {
-        let angle = -std.f64.TAU * i.to_f64() / n.to_f64()
-        twiddles[i] = Bin { re: std.f64.cos(angle), im: std.f64.sin(angle) }
+
+    let m = n / 2
+    let bits = 0u64
+    let tmp = m
+    while tmp > 1 { tmp >>= 1; bits += 1 }
+    let odd_half = (bits & 1u64) != 0u64
+    let base_span = if odd_half { 8u64 } else { 4u64 }
+    let num_blocks = m / base_span
+    let r4_digits = (bits - (if odd_half { 3u64 } else { 2u64 })) / 2
+
+    let order = Vec.filled(num_blocks, 0u64)
+    for g in 0..num_blocks {
+        order[g] = rev_base4(g, r4_digits)
     }
+
+    let tw_total = 0u64
+    let q = base_span
+    while q < m {
+        tw_total += q * 6
+        q *= 4
+    }
+    let tw = Vec.filled(tw_total, 0.0f64)
+
+    let off = 0u64
+    let q2 = base_span
+    while q2 < m {
+        let span = q2 * 4
+        let step = -std.f64.TAU / span.to_f64()
+        let j = 0u64
+        while j < q2 {
+            let a1_0 = step * j.to_f64()
+            let a1_1 = step * (j + 1).to_f64()
+            tw[off]      = std.f64.cos(a1_0)
+            tw[off + 1]  = std.f64.cos(a1_1)
+            tw[off + 2]  = std.f64.sin(a1_0)
+            tw[off + 3]  = std.f64.sin(a1_1)
+            tw[off + 4]  = std.f64.cos(a1_0 * 2.0)
+            tw[off + 5]  = std.f64.cos(a1_1 * 2.0)
+            tw[off + 6]  = std.f64.sin(a1_0 * 2.0)
+            tw[off + 7]  = std.f64.sin(a1_1 * 2.0)
+            tw[off + 8]  = std.f64.cos(a1_0 * 3.0)
+            tw[off + 9]  = std.f64.cos(a1_1 * 3.0)
+            tw[off + 10] = std.f64.sin(a1_0 * 3.0)
+            tw[off + 11] = std.f64.sin(a1_1 * 3.0)
+            off += 12
+            j += 2
+        }
+        q2 *= 4
+    }
+
+    let unpack_len = m / 2 + 1
+    let unpack_re = Vec.filled(unpack_len, 0.0f64)
+    let unpack_im = Vec.filled(unpack_len, 0.0f64)
+    let ustep = -std.f64.TAU / n.to_f64()
+    for k in 0..unpack_len {
+        let a = ustep * k.to_f64()
+        unpack_re[k] = std.f64.cos(a)
+        unpack_im[k] = std.f64.sin(a)
+    }
+
     .Some(RealFft {
-        order: move order, twiddles: move twiddles, scratch: Vec.filled(n, Bin { re: 0.0, im: 0.0 }),
+        size: n, half: m, odd_half: odd_half,
+        order: move order,
+        tw: move tw,
+        unpack_re: move unpack_re, unpack_im: move unpack_im,
+        re: Vec.filled(m, 0.0f64), im: Vec.filled(m, 0.0f64),
     })
 }
 
-pub fn RealFft.bins(fft: RealFft) -> u64 { fft.scratch.len() / 2 + 1 }
+pub fn RealFft.bins(fft: RealFft) -> u64 { fft.size / 2 + 1 }
 
-priv fn RealFft.transform(mut fft: RealFft, inverse: bool) {
-    let n = fft.scratch.len()
-    let span = 2u64
-    while span <= n {
-        let half = span / 2
-        let stride = n / span
-        for group in 0..stride {
-            let start = group * span
-            for j in 0..half {
-                let w = fft.twiddles[j * stride]
-                let a = fft.scratch[start + j]
-                let b = fft.scratch[start + j + half]
-                let wi = if inverse { -w.im } else { w.im }
-                let re = b.re * w.re - b.im * wi
-                let im = b.re * wi + b.im * w.re
-                fft.scratch[start + j] = Bin { re: a.re + re, im: a.im + im }
-                fft.scratch[start + j + half] = Bin { re: a.re - re, im: a.im - im }
-            }
+/// Single radix-4 group over `re[0..8*pairs]` and `im[0..8*pairs]` with packed twiddles.
+@inline
+priv fn radix4_group(pairs: u64, tw: [f64], mut re: [f64], mut im: [f64]) {
+    if pairs == 0 || pairs > 1073741824u64 { return }
+    let rq = pairs * 2
+    let rq2 = pairs * 4
+    let rq3 = pairs * 6
+    let rspan = pairs * 8
+    let tw_need = pairs * 12
+    if re.len() < rspan || im.len() < rspan || tw.len() < tw_need { return }
+    for p in 0..pairs {
+        let j = p * 2
+        let t = p * 12
+        let j1 = j + rq
+        let j2 = j + rq2
+        let j3 = j + rq3
+
+        let x1r = std.simd.f64x2.load_slice(re, j1)
+        let x1i = std.simd.f64x2.load_slice(im, j1)
+        let w1r = std.simd.f64x2.load_slice(tw, t)
+        let w1i = std.simd.f64x2.load_slice(tw, t + 2)
+        let a1r = std.simd.f64x2.fma(std.simd.f64x2.neg(x1i), w1i, std.simd.f64x2.mul(x1r, w1r))
+        let a1i = std.simd.f64x2.fma(x1r, w1i, std.simd.f64x2.mul(x1i, w1r))
+
+        let x2r = std.simd.f64x2.load_slice(re, j2)
+        let x2i = std.simd.f64x2.load_slice(im, j2)
+        let w2r = std.simd.f64x2.load_slice(tw, t + 4)
+        let w2i = std.simd.f64x2.load_slice(tw, t + 6)
+        let a2r = std.simd.f64x2.fma(std.simd.f64x2.neg(x2i), w2i, std.simd.f64x2.mul(x2r, w2r))
+        let a2i = std.simd.f64x2.fma(x2r, w2i, std.simd.f64x2.mul(x2i, w2r))
+
+        let x3r = std.simd.f64x2.load_slice(re, j3)
+        let x3i = std.simd.f64x2.load_slice(im, j3)
+        let w3r = std.simd.f64x2.load_slice(tw, t + 8)
+        let w3i = std.simd.f64x2.load_slice(tw, t + 10)
+        let a3r = std.simd.f64x2.fma(std.simd.f64x2.neg(x3i), w3i, std.simd.f64x2.mul(x3r, w3r))
+        let a3i = std.simd.f64x2.fma(x3r, w3i, std.simd.f64x2.mul(x3i, w3r))
+
+        let a0r = std.simd.f64x2.load_slice(re, j)
+        let a0i = std.simd.f64x2.load_slice(im, j)
+
+        let t0r = std.simd.f64x2.add(a0r, a2r)
+        let t0i = std.simd.f64x2.add(a0i, a2i)
+        let t1r = std.simd.f64x2.sub(a0r, a2r)
+        let t1i = std.simd.f64x2.sub(a0i, a2i)
+        let t2r = std.simd.f64x2.add(a1r, a3r)
+        let t2i = std.simd.f64x2.add(a1i, a3i)
+        let t3r = std.simd.f64x2.sub(a1r, a3r)
+        let t3i = std.simd.f64x2.sub(a1i, a3i)
+
+        std.simd.f64x2.store_slice(std.simd.f64x2.add(t0r, t2r), mut re, j)
+        std.simd.f64x2.store_slice(std.simd.f64x2.add(t0i, t2i), mut im, j)
+        std.simd.f64x2.store_slice(std.simd.f64x2.add(t1r, t3i), mut re, j1)
+        std.simd.f64x2.store_slice(std.simd.f64x2.sub(t1i, t3r), mut im, j1)
+        std.simd.f64x2.store_slice(std.simd.f64x2.sub(t0r, t2r), mut re, j2)
+        std.simd.f64x2.store_slice(std.simd.f64x2.sub(t0i, t2i), mut im, j2)
+        std.simd.f64x2.store_slice(std.simd.f64x2.sub(t1r, t3i), mut re, j3)
+        std.simd.f64x2.store_slice(std.simd.f64x2.add(t1i, t3r), mut im, j3)
+    }
+}
+
+/// Radix-4 DIT stages over SoA scratch `re[0..m]`, `im[0..m]` using 2-wide NEON SIMD FMA.
+@inline(never)
+@overflow(wrap)
+priv fn radix4_stages(m: u64, start_q: u64, tw: [f64], mut re: [f64], mut im: [f64]) {
+    if re.len() < m || im.len() < m || m > 2147483648u64 { return }
+    let tw_off = 0u64
+    let q = start_q
+    while q < m {
+        let span = q * 4
+        let tw_len = q * 6
+        if tw_off + tw_len > tw.len() { return }
+        let stage_tw = tw[tw_off..(tw_off + tw_len)]
+        let pairs = q / 2
+        let start = 0u64
+        while start + span <= m {
+            let end = start + span
+            radix4_group(pairs, stage_tw, mut re[start..end], mut im[start..end])
+            start = end
         }
-        span *= 2
+        tw_off += tw_len
+        q *= 4
+    }
+}
+
+/// Fused bit-reversed load of real `input[0..2*m]` + radix-4 base stage into `re`/`im`.
+@inline(never)
+priv fn load_radix4_real(input: [f64], order: [u64], m: u64, mut re: [f64], mut im: [f64]) {
+    let blocks = m / 4
+    if blocks == 0 || blocks > 268435456u64 || input.len() < m * 2 || re.len() < m || im.len() < m || order.len() < blocks { return }
+    let mask = blocks - 1
+    let step = blocks * 2
+    for g in 0..blocks {
+        let p = (order[g] & mask) * 2
+        let p1 = p + step
+        let p2 = p1 + step
+        let p3 = p2 + step
+        let out = g * 4
+        if p3 + 1 >= input.len() || out + 3 >= re.len() || out + 3 >= im.len() { return }
+
+        let x0 = std.simd.f64x2.load_slice(input, p)
+        let x2 = std.simd.f64x2.load_slice(input, p2)
+        let t0 = std.simd.f64x2.add(x0, x2)
+        let t1 = std.simd.f64x2.sub(x0, x2)
+
+        let x1 = std.simd.f64x2.load_slice(input, p1)
+        let x3 = std.simd.f64x2.load_slice(input, p3)
+        let t2 = std.simd.f64x2.add(x1, x3)
+        let t3 = std.simd.f64x2.sub(x1, x3)
+
+        let t0r = std.simd.f64x2.lane(t0, 0); let t0i = std.simd.f64x2.lane(t0, 1)
+        let t1r = std.simd.f64x2.lane(t1, 0); let t1i = std.simd.f64x2.lane(t1, 1)
+        let t2r = std.simd.f64x2.lane(t2, 0); let t2i = std.simd.f64x2.lane(t2, 1)
+        let t3r = std.simd.f64x2.lane(t3, 0); let t3i = std.simd.f64x2.lane(t3, 1)
+
+        re[out]     = t0r + t2r; im[out]     = t0i + t2i
+        re[out + 1] = t1r + t3i; im[out + 1] = t1i - t3r
+        re[out + 2] = t0r - t2r; im[out + 2] = t0i - t2i
+        re[out + 3] = t1r - t3i; im[out + 3] = t1i + t3r
+    }
+}
+
+/// Fused bit-reversed load of real `input[0..2*m]` + radix-8 base stage into `re`/`im`.
+@inline(never)
+priv fn load_radix8_real(input: [f64], order: [u64], m: u64, mut re: [f64], mut im: [f64]) {
+    let blocks = m / 8
+    if blocks == 0 || blocks > 134217728u64 || input.len() < m * 2 || re.len() < m || im.len() < m || order.len() < blocks { return }
+    let mask = blocks - 1
+    let step = blocks * 2
+    for g in 0..blocks {
+        let p0 = (order[g] & mask) * 2
+        let p1 = p0 + step
+        let p2 = p1 + step
+        let p3 = p2 + step
+        let p4 = p3 + step
+        let p5 = p4 + step
+        let p6 = p5 + step
+        let p7 = p6 + step
+        let out = g * 8
+        if p7 + 1 >= input.len() || out + 7 >= re.len() || out + 7 >= im.len() { return }
+
+        // Even 4-pt DFT first to keep live register pressure low (zero spills).
+        let x0 = std.simd.f64x2.load_slice(input, p0)
+        let x4 = std.simd.f64x2.load_slice(input, p4)
+        let e0 = std.simd.f64x2.add(x0, x4)
+        let e1 = std.simd.f64x2.sub(x0, x4)
+        let x2 = std.simd.f64x2.load_slice(input, p2)
+        let x6 = std.simd.f64x2.load_slice(input, p6)
+        let e2 = std.simd.f64x2.add(x2, x6)
+        let e3 = std.simd.f64x2.sub(x2, x6)
+
+        let a0r = std.simd.f64x2.lane(e0, 0) + std.simd.f64x2.lane(e2, 0)
+        let a0i = std.simd.f64x2.lane(e0, 1) + std.simd.f64x2.lane(e2, 1)
+        let a2r = std.simd.f64x2.lane(e0, 0) - std.simd.f64x2.lane(e2, 0)
+        let a2i = std.simd.f64x2.lane(e0, 1) - std.simd.f64x2.lane(e2, 1)
+        let a1r = std.simd.f64x2.lane(e1, 0) + std.simd.f64x2.lane(e3, 1)
+        let a1i = std.simd.f64x2.lane(e1, 1) - std.simd.f64x2.lane(e3, 0)
+        let a3r = std.simd.f64x2.lane(e1, 0) - std.simd.f64x2.lane(e3, 1)
+        let a3i = std.simd.f64x2.lane(e1, 1) + std.simd.f64x2.lane(e3, 0)
+
+        // Odd 4-pt DFT reuses the same SIMD registers.
+        let x1 = std.simd.f64x2.load_slice(input, p1)
+        let x5 = std.simd.f64x2.load_slice(input, p5)
+        let o0 = std.simd.f64x2.add(x1, x5)
+        let o1 = std.simd.f64x2.sub(x1, x5)
+        let x3 = std.simd.f64x2.load_slice(input, p3)
+        let x7 = std.simd.f64x2.load_slice(input, p7)
+        let o2 = std.simd.f64x2.add(x3, x7)
+        let o3 = std.simd.f64x2.sub(x3, x7)
+
+        let b0r = std.simd.f64x2.lane(o0, 0) + std.simd.f64x2.lane(o2, 0)
+        let b0i = std.simd.f64x2.lane(o0, 1) + std.simd.f64x2.lane(o2, 1)
+        let b2r = std.simd.f64x2.lane(o0, 0) - std.simd.f64x2.lane(o2, 0)
+        let b2i = std.simd.f64x2.lane(o0, 1) - std.simd.f64x2.lane(o2, 1)
+        let b1r = std.simd.f64x2.lane(o1, 0) + std.simd.f64x2.lane(o3, 1)
+        let b1i = std.simd.f64x2.lane(o1, 1) - std.simd.f64x2.lane(o3, 0)
+        let b3r = std.simd.f64x2.lane(o1, 0) - std.simd.f64x2.lane(o3, 1)
+        let b3i = std.simd.f64x2.lane(o1, 1) + std.simd.f64x2.lane(o3, 0)
+
+        let t1r = SQRT1_2 * (b1r + b1i)
+        let t1i = SQRT1_2 * (b1i - b1r)
+        let t2r = b2i
+        let t2i = -b2r
+        let t3r = SQRT1_2 * (b3i - b3r)
+        let t3i = -SQRT1_2 * (b3r + b3i)
+
+        re[out]     = a0r + b0r; im[out]     = a0i + b0i
+        re[out + 1] = a1r + t1r; im[out + 1] = a1i + t1i
+        re[out + 2] = a2r + t2r; im[out + 2] = a2i + t2i
+        re[out + 3] = a3r + t3r; im[out + 3] = a3i + t3i
+        re[out + 4] = a0r - b0r; im[out + 4] = a0i - b0i
+        re[out + 5] = a1r - t1r; im[out + 5] = a1i - t1i
+        re[out + 6] = a2r - t2r; im[out + 6] = a2i - t2i
+        re[out + 7] = a3r - t3r; im[out + 7] = a3i - t3i
+    }
+}
+
+/// Fused bit-reversed load of complex packed `src_re`/`src_im` + radix-4 base stage.
+@inline(never)
+priv fn load_radix4_complex(src_re: [f64], src_im: [f64], order: [u64], m: u64, mut re: [f64], mut im: [f64]) {
+    let blocks = m / 4
+    if blocks == 0 || blocks > 268435456u64 || src_re.len() < m || src_im.len() < m || re.len() < m || im.len() < m || order.len() < blocks { return }
+    let mask = blocks - 1
+    let step = blocks
+    for g in 0..blocks {
+        let p = order[g] & mask
+        let p1 = p + step
+        let p2 = p1 + step
+        let p3 = p2 + step
+        let out = g * 4
+        if p3 >= src_re.len() || p3 >= src_im.len() || out + 3 >= re.len() || out + 3 >= im.len() { return }
+
+        let x0r = src_re[p];  let x0i = src_im[p]
+        let x2r = src_re[p2]; let x2i = src_im[p2]
+        let t0r = x0r + x2r;  let t0i = x0i + x2i
+        let t1r = x0r - x2r;  let t1i = x0i - x2i
+
+        let x1r = src_re[p1]; let x1i = src_im[p1]
+        let x3r = src_re[p3]; let x3i = src_im[p3]
+        let t2r = x1r + x3r;  let t2i = x1i + x3i
+        let t3r = x1r - x3r;  let t3i = x1i - x3i
+
+        re[out]     = t0r + t2r; im[out]     = t0i + t2i
+        re[out + 1] = t1r + t3i; im[out + 1] = t1i - t3r
+        re[out + 2] = t0r - t2r; im[out + 2] = t0i - t2i
+        re[out + 3] = t1r - t3i; im[out + 3] = t1i + t3r
+    }
+}
+
+/// Fused bit-reversed load of complex packed `src_re`/`src_im` + radix-8 base stage.
+@inline(never)
+priv fn load_radix8_complex(src_re: [f64], src_im: [f64], order: [u64], m: u64, mut re: [f64], mut im: [f64]) {
+    let blocks = m / 8
+    if blocks == 0 || blocks > 134217728u64 || src_re.len() < m || src_im.len() < m || re.len() < m || im.len() < m || order.len() < blocks { return }
+    let mask = blocks - 1
+    let step = blocks
+    for g in 0..blocks {
+        let p0 = order[g] & mask
+        let p1 = p0 + step
+        let p2 = p1 + step
+        let p3 = p2 + step
+        let p4 = p3 + step
+        let p5 = p4 + step
+        let p6 = p5 + step
+        let p7 = p6 + step
+        let out = g * 8
+        if p7 >= src_re.len() || p7 >= src_im.len() || out + 7 >= re.len() || out + 7 >= im.len() { return }
+
+        let x0r = src_re[p0]; let x0i = src_im[p0]
+        let x4r = src_re[p4]; let x4i = src_im[p4]
+        let e0r = x0r + x4r;  let e0i = x0i + x4i
+        let e1r = x0r - x4r;  let e1i = x0i - x4i
+        let x2r = src_re[p2]; let x2i = src_im[p2]
+        let x6r = src_re[p6]; let x6i = src_im[p6]
+        let e2r = x2r + x6r;  let e2i = x2i + x6i
+        let e3r = x2r - x6r;  let e3i = x2i - x6i
+        let a0r = e0r + e2r;  let a0i = e0i + e2i
+        let a1r = e1r + e3i;  let a1i = e1i - e3r
+        let a2r = e0r - e2r;  let a2i = e0i - e2i
+        let a3r = e1r - e3i;  let a3i = e1i + e3r
+
+        let x1r = src_re[p1]; let x1i = src_im[p1]
+        let x5r = src_re[p5]; let x5i = src_im[p5]
+        let o0r = x1r + x5r;  let o0i = x1i + x5i
+        let o1r = x1r - x5r;  let o1i = x1i - x5i
+        let x3r = src_re[p3]; let x3i = src_im[p3]
+        let x7r = src_re[p7]; let x7i = src_im[p7]
+        let o2r = x3r + x7r;  let o2i = x3i + x7i
+        let o3r = x3r - x7r;  let o3i = x3i - x7i
+        let b0r = o0r + o2r;  let b0i = o0i + o2i
+        let b1r = o1r + o3i;  let b1i = o1i - o3r
+        let b2r = o0r - o2r;  let b2i = o0i - o2i
+        let b3r = o1r - o3i;  let b3i = o1i + o3r
+
+        let t1r = SQRT1_2 * (b1r + b1i)
+        let t1i = SQRT1_2 * (b1i - b1r)
+        let t2r = b2i
+        let t2i = -b2r
+        let t3r = SQRT1_2 * (b3i - b3r)
+        let t3i = -SQRT1_2 * (b3r + b3i)
+
+        re[out]     = a0r + b0r; im[out]     = a0i + b0i
+        re[out + 1] = a1r + t1r; im[out + 1] = a1i + t1i
+        re[out + 2] = a2r + t2r; im[out + 2] = a2i + t2i
+        re[out + 3] = a3r + t3r; im[out + 3] = a3i + t3i
+        re[out + 4] = a0r - b0r; im[out + 4] = a0i - b0i
+        re[out + 5] = a1r - t1r; im[out + 5] = a1i - t1i
+        re[out + 6] = a2r - t2r; im[out + 6] = a2i - t2i
+        re[out + 7] = a3r - t3r; im[out + 7] = a3i - t3i
+    }
+}
+
+/// Unpack M-point complex DFT into N/2 + 1 real-DFT bins using 2-wide SIMD FMA.
+@inline(never)
+@overflow(wrap)
+priv fn unpack_real(m: u64, re: [f64], im: [f64], ur: [f64], ui: [f64], mut output: [Bin]) {
+    let q = m / 2
+    if q < 2 || m != q * 2 || re.len() < m || im.len() < m || ur.len() <= q || ui.len() <= q || output.len() < m + 1 { return }
+    output[0] = Bin { re: re[0] + im[0], im: 0.0 }
+    output[m] = Bin { re: re[0] - im[0], im: 0.0 }
+    output[q] = Bin { re: re[q], im: -im[q] }
+
+    let half = std.simd.f64x2.splat(0.5)
+    let k = 1u64
+    while k + 1 < q {
+        let mk1 = m - k - 1
+        let ar = std.simd.f64x2.load_slice(re, k)
+        let ai = std.simd.f64x2.load_slice(im, k)
+        let br_raw = std.simd.f64x2.load_slice(re, mk1)
+        let bi_raw = std.simd.f64x2.load_slice(im, mk1)
+        let br = std.simd.f64x2.from_array([std.simd.f64x2.lane(br_raw, 1), std.simd.f64x2.lane(br_raw, 0)])
+        let bi = std.simd.f64x2.from_array([std.simd.f64x2.lane(bi_raw, 1), std.simd.f64x2.lane(bi_raw, 0)])
+
+        let er = std.simd.f64x2.mul(half, std.simd.f64x2.add(ar, br))
+        let ei = std.simd.f64x2.mul(half, std.simd.f64x2.sub(ai, bi))
+        let or_ = std.simd.f64x2.mul(half, std.simd.f64x2.add(ai, bi))
+        let oi = std.simd.f64x2.mul(half, std.simd.f64x2.sub(br, ar))
+
+        let wr = std.simd.f64x2.load_slice(ur, k)
+        let wi = std.simd.f64x2.load_slice(ui, k)
+        let tr = std.simd.f64x2.fma(std.simd.f64x2.neg(oi), wi, std.simd.f64x2.mul(or_, wr))
+        let ti = std.simd.f64x2.fma(or_, wi, std.simd.f64x2.mul(oi, wr))
+
+        let out_kr = std.simd.f64x2.add(er, tr)
+        let out_ki = std.simd.f64x2.add(ei, ti)
+        let out_mr = std.simd.f64x2.sub(er, tr)
+        let out_mi = std.simd.f64x2.sub(ti, ei)
+
+        output[k] = Bin { re: std.simd.f64x2.lane(out_kr, 0), im: std.simd.f64x2.lane(out_ki, 0) }
+        output[k + 1] = Bin { re: std.simd.f64x2.lane(out_kr, 1), im: std.simd.f64x2.lane(out_ki, 1) }
+        output[mk1 + 1] = Bin { re: std.simd.f64x2.lane(out_mr, 0), im: std.simd.f64x2.lane(out_mi, 0) }
+        output[mk1] = Bin { re: std.simd.f64x2.lane(out_mr, 1), im: std.simd.f64x2.lane(out_mi, 1) }
+        k += 2
+    }
+    if k < q {
+        let mk = m - k
+        let ar = re[k];  let ai = im[k]
+        let br = re[mk]; let bi = im[mk]
+        let er = 0.5 * (ar + br)
+        let ei = 0.5 * (ai - bi)
+        let or_ = 0.5 * (ai + bi)
+        let oi = 0.5 * (br - ar)
+        let wr = ur[k];  let wi = ui[k]
+        let tr = or_ * wr - oi * wi
+        let ti = or_ * wi + oi * wr
+        output[k] = Bin { re: er + tr, im: ei + ti }
+        output[mk] = Bin { re: er - tr, im: ti - ei }
     }
 }
 
 /// Return the non-negative bins of the unnormalized DFT (DC through Nyquist).
 /// Buffer lengths must match the prepared transform. Bad lengths leave output untouched.
 pub fn RealFft.forward(mut fft: RealFft, input: [f64], mut output: [Bin]) -> bool {
-    let n = fft.scratch.len()
-    if input.len() != n || output.len() != fft.bins() { return false }
-    for i in 0..n { fft.scratch[fft.order[i]] = Bin { re: input[i], im: 0.0 } }
-    fft.transform(false)
-    for i in 0..output.len() { output[i] = fft.scratch[i] }
+    let n = fft.size
+    let m = fft.half
+    if input.len() != n || output.len() != m + 1 { return false }
+    if n == 1 {
+        output[0] = Bin { re: input[0], im: 0.0 }
+        return true
+    }
+    if n == 2 {
+        output[0] = Bin { re: input[0] + input[1], im: 0.0 }
+        output[1] = Bin { re: input[0] - input[1], im: 0.0 }
+        return true
+    }
+    if n == 4 {
+        let e0 = input[0] + input[2]
+        let e1 = input[0] - input[2]
+        let o0 = input[1] + input[3]
+        let o1 = input[1] - input[3]
+        output[0] = Bin { re: e0 + o0, im: 0.0 }
+        output[1] = Bin { re: e1, im: -o1 }
+        output[2] = Bin { re: e0 - o0, im: 0.0 }
+        return true
+    }
+
+    if fft.odd_half {
+        load_radix8_real(input, fft.order.view_of(), m, mut fft.re, mut fft.im)
+        radix4_stages(m, 8, fft.tw.view_of(), mut fft.re, mut fft.im)
+    } else {
+        load_radix4_real(input, fft.order.view_of(), m, mut fft.re, mut fft.im)
+        radix4_stages(m, 4, fft.tw.view_of(), mut fft.re, mut fft.im)
+    }
+
+    unpack_real(m, fft.re.view_of(), fft.im.view_of(), fft.unpack_re.view_of(), fft.unpack_im.view_of(), mut output)
     true
 }
 
-/// Transform two signals at the cost of one. Each output matches what `forward`
-/// returns for its own input.
+/// Transform two signals with the same prepared plan. Each output matches what
+/// `forward` returns for its own input.
 pub fn RealFft.forward_pair(mut fft: RealFft, first: [f64], second: [f64], mut first_bins: [Bin], mut second_bins: [Bin]) -> bool {
-    let n = fft.scratch.len()
-    if first.len() != n || second.len() != n || first_bins.len() != fft.bins() || second_bins.len() != fft.bins() { return false }
-    for i in 0..n { fft.scratch[fft.order[i]] = Bin { re: first[i], im: second[i] } }
-    fft.transform(false)
-    for k in 0..first_bins.len() {
-        let a = fft.scratch[k]
-        let b = fft.scratch[(n - k) % n]
-        first_bins[k] = Bin { re: 0.5 * (a.re + b.re), im: 0.5 * (a.im - b.im) }
-        second_bins[k] = Bin { re: 0.5 * (a.im + b.im), im: 0.5 * (b.re - a.re) }
+    let n = fft.size
+    let bins = fft.bins()
+    if first.len() != n || second.len() != n || first_bins.len() != bins || second_bins.len() != bins { return false }
+    fft.forward(first, mut first_bins) && fft.forward(second, mut second_bins)
+}
+
+/// Pack N/2 + 1 conjugate-symmetric bins into conj(Z[0..M]) inside `output[0..2*M]`.
+@inline(never)
+@overflow(wrap)
+priv fn pack_inverse(m: u64, input: [Bin], ur: [f64], ui: [f64], mut output: [f64]) {
+    let q = m / 2
+    if q < 2 || m != q * 2 || input.len() < m + 1 || ur.len() <= q || ui.len() <= q || output.len() < m * 2 { return }
+    output[0] = 0.5 * (input[0].re + input[m].re)
+    output[m] = -0.5 * (input[0].re - input[m].re)
+    output[q] = input[q].re
+    output[m + q] = input[q].im
+
+    let half = std.simd.f64x2.splat(0.5)
+    let k = 1u64
+    while k + 1 < q {
+        let mk1 = m - k - 1
+        let a0 = input[k]
+        let a1 = input[k + 1]
+        let b0 = input[mk1 + 1]
+        let b1 = input[mk1]
+        let ar = std.simd.f64x2.from_array([a0.re, a1.re])
+        let ai = std.simd.f64x2.from_array([a0.im, a1.im])
+        let br = std.simd.f64x2.from_array([b0.re, b1.re])
+        let bi = std.simd.f64x2.from_array([b0.im, b1.im])
+
+        let er = std.simd.f64x2.mul(half, std.simd.f64x2.add(ar, br))
+        let ei = std.simd.f64x2.mul(half, std.simd.f64x2.sub(ai, bi))
+        let dr = std.simd.f64x2.mul(half, std.simd.f64x2.sub(ar, br))
+        let di = std.simd.f64x2.mul(half, std.simd.f64x2.add(ai, bi))
+
+        let wr = std.simd.f64x2.load_slice(ur, k)
+        let wi = std.simd.f64x2.load_slice(ui, k)
+        let or_ = std.simd.f64x2.fma(dr, wr, std.simd.f64x2.mul(di, wi))
+        let oi = std.simd.f64x2.fma(std.simd.f64x2.neg(dr), wi, std.simd.f64x2.mul(di, wr))
+
+        let zkr = std.simd.f64x2.sub(er, oi)
+        let zki = std.simd.f64x2.neg(std.simd.f64x2.add(ei, or_))
+        let zmr = std.simd.f64x2.add(er, oi)
+        let zmi = std.simd.f64x2.sub(ei, or_)
+
+        std.simd.f64x2.store_slice(zkr, mut output, k)
+        std.simd.f64x2.store_slice(zki, mut output, m + k)
+        std.simd.f64x2.store_slice(std.simd.f64x2.from_array([std.simd.f64x2.lane(zmr, 1), std.simd.f64x2.lane(zmr, 0)]), mut output, mk1)
+        std.simd.f64x2.store_slice(std.simd.f64x2.from_array([std.simd.f64x2.lane(zmi, 1), std.simd.f64x2.lane(zmi, 0)]), mut output, m + mk1)
+        k += 2
     }
-    true
+    if k < q {
+        let mk = m - k
+        let a = input[k]
+        let b = input[mk]
+        let er = 0.5 * (a.re + b.re)
+        let ei = 0.5 * (a.im - b.im)
+        let dr = 0.5 * (a.re - b.re)
+        let di = 0.5 * (a.im + b.im)
+        let wr = ur[k]; let wi = ui[k]
+        let or_ = dr * wr + di * wi
+        let oi = di * wr - dr * wi
+        output[k] = er - oi
+        output[m + k] = -(ei + or_)
+        output[mk] = er + oi
+        output[m + mk] = ei - or_
+    }
 }
 
 /// Rebuild the negative bins by conjugation. Ignore imaginary DC and Nyquist
 /// values and apply 1/N normalization to the inverse.
 pub fn RealFft.inverse(mut fft: RealFft, input: [Bin], mut output: [f64]) -> bool {
-    let n = fft.scratch.len()
-    if input.len() != fft.bins() || output.len() != n { return false }
-    for i in 0..n {
-        let value = if i > n / 2 {
-            let bin = input[n - i]
-            Bin { re: bin.re, im: -bin.im }
-        } else if i == 0 || i == n / 2 {
-            Bin { re: input[i].re, im: 0.0 }
-        } else {
-            input[i]
-        }
-        fft.scratch[fft.order[i]] = value
+    let n = fft.size
+    let m = fft.half
+    if input.len() != m + 1 || output.len() != n { return false }
+    if n == 1 {
+        output[0] = input[0].re
+        return true
     }
-    fft.transform(true)
-    let scale = 1.0 / n.to_f64()
-    for i in 0..n { output[i] = fft.scratch[i].re * scale }
+    if n == 2 {
+        output[0] = 0.5 * (input[0].re + input[1].re)
+        output[1] = 0.5 * (input[0].re - input[1].re)
+        return true
+    }
+    if n == 4 {
+        let a = input[0].re
+        let b = input[1]
+        let c = input[2].re
+        output[0] = 0.25 * (a + 2.0 * b.re + c)
+        output[1] = 0.25 * (a - 2.0 * b.im - c)
+        output[2] = 0.25 * (a - 2.0 * b.re + c)
+        output[3] = 0.25 * (a + 2.0 * b.im - c)
+        return true
+    }
+
+    pack_inverse(m, input, fft.unpack_re.view_of(), fft.unpack_im.view_of(), mut output)
+
+    if fft.odd_half {
+        load_radix8_complex(output[0..m], output[m..n], fft.order.view_of(), m, mut fft.re, mut fft.im)
+        radix4_stages(m, 8, fft.tw.view_of(), mut fft.re, mut fft.im)
+    } else {
+        load_radix4_complex(output[0..m], output[m..n], fft.order.view_of(), m, mut fft.re, mut fft.im)
+        radix4_stages(m, 4, fft.tw.view_of(), mut fft.re, mut fft.im)
+    }
+
+    let scale = 1.0 / m.to_f64()
+    let neg_scale = -scale
+    let re = fft.re.view_of()
+    let im = fft.im.view_of()
+    if re.len() < m || im.len() < m { return false }
+    for k in 0..m {
+        output[2 * k] = re[k] * scale
+        output[2 * k + 1] = im[k] * neg_scale
+    }
     true
 }

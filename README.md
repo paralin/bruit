@@ -51,8 +51,8 @@ Features:
   keeps drum attacks and stereo cues, and can hold a voice's formants in place.
 - **Spectral blocks.** `SpectralStream` hands you one stereo spectrum at a time and rebuilds the
   stream with overlap-add.
-- **Reusable double-precision real FFT.** Radix-2 Cooley-Tukey forward and inverse real transforms
-  with precomputed bit-reversal order, twiddle factors, and internal scratch.
+- **Reusable double-precision real FFT.** Half-size complex packing with fused radix-4/radix-8 base
+  and SIMD radix-4 stages, precomputed twiddle tables, and reusable SoA scratch.
 - **Measurements.** `StereoSpectrum` averages power and cross-power, `correlate` finds the lag between
   two signals, `find_beat_rate` and `fold_beats` find tempo and beat phase, `onset_strength` marks
   hits, and `pitch_classes` and `find_tuning` read key and tuning. These run offline and allocate.
@@ -223,8 +223,9 @@ limiter.reset()
 
 ### Real FFT
 
-`bruit.RealFft` prepares a reusable double-precision radix-2 transform for real-valued signals,
-storing its bit-reversal order, twiddle factors, and complex scratch inside the plan:
+`bruit.RealFft` prepares a reusable double-precision real transform using half-size complex packing
+with fused radix-4/radix-8 base and SIMD radix-4 stages, storing its permutation order, packed
+twiddle factors, and SoA scratch inside the plan:
 
 ```blood
 let .Some(fft) = bruit.RealFft.prepare(1024) else { return }

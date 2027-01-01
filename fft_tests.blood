@@ -6,7 +6,7 @@ priv fn round_trip(mut fft: RealFft, input: [f64], mut spectrum: [Bin], mut outp
 }
 
 test "the reusable real FFT matches a direct DFT and a round trip" {
-    for n in [1u32, 32u32, 512u32, 1024u32] {
+    for n in [1u32, 2u32, 4u32, 8u32, 16u32, 32u32, 64u32, 512u32, 1024u32, 2048u32] {
         let .Some(fft) = RealFft.prepare(n) else {
             assert false
             return

@@ -67,10 +67,12 @@ priv fn SpectralStream.store_input(mut s: SpectralStream, x: Frame) {
 
 priv fn SpectralStream.analyze(mut s: SpectralStream) {
     let n = s.window.len()
-    for i in 0..n { s.time[i] = s.window[i] * s.input[(s.next + i) % n].left }
+    let mask = n - 1
+    let start = s.next
+    for i in 0..n { s.time[i] = s.window[i] * s.input[(start + i) & mask].left }
     let _ = s.fft.forward(s.time, mut s.temp)
     for k in 0..s.temp.len() { s.spectrum[k].left = s.temp[k] }
-    for i in 0..n { s.time[i] = s.window[i] * s.input[(s.next + i) % n].right }
+    for i in 0..n { s.time[i] = s.window[i] * s.input[(start + i) & mask].right }
     let _ = s.fft.forward(s.time, mut s.temp)
     for k in 0..s.temp.len() { s.spectrum[k].right = s.temp[k] }
     s.state = .Spectrum
@@ -105,13 +107,15 @@ pub fn SpectralStream.set_bin(mut s: SpectralStream, k: u64, value: StereoBin) -
 pub fn SpectralStream.synthesize(mut s: SpectralStream) -> bool {
     if !(s.state is .Spectrum) { return false }
     let n = s.window.len()
+    let mask = n - 1
+    let head = s.head
     let scale = 2.0 * s.hop.to_f64() / n.to_f64()
     for k in 0..s.temp.len() { s.temp[k] = s.spectrum[k].left }
     let _ = s.fft.inverse(s.temp, mut s.time)
-    for i in 0..n { s.overlap[(s.head + i) % n].left += s.time[i] * s.window[i] * scale }
+    for i in 0..n { s.overlap[(head + i) & mask].left += s.time[i] * s.window[i] * scale }
     for k in 0..s.temp.len() { s.temp[k] = s.spectrum[k].right }
     let _ = s.fft.inverse(s.temp, mut s.time)
-    for i in 0..n { s.overlap[(s.head + i) % n].right += s.time[i] * s.window[i] * scale }
+    for i in 0..n { s.overlap[(head + i) & mask].right += s.time[i] * s.window[i] * scale }
     let limit = if s.finish_left is .Some(left) { std.num.min(s.hop, left) } else { s.hop }
     s.state = .Output(limit)
     true

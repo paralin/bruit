@@ -13,27 +13,33 @@ pub struct Resampler {
     input_rate: u64,
     output_rate: u64,
     radius: u64,
+    width: u64,
     phase: u64,
     phases: u64,
+    exact: bool,
+    step_whole: u64,
+    step_rem: u64,
     need: u64,
     next: u64,
     padding: u64,
     draining: bool,
     weights: Vec<f64>,
-    history: Vec<Frame>,
+    // Mirrored SoA history (length 2 * width) so every convolution reads one contiguous slice.
+    hist_l: Vec<f64>,
+    hist_r: Vec<f64>,
 }
 
 priv const MAX_PHASES: u64 = 1024
 
-priv fn phase_count(input: u64, output: u64) -> u64 {
-    let a = input
-    let b = output
+priv fn gcd_u64(x: u64, y: u64) -> u64 {
+    let a = x
+    let b = y
     while b != 0 {
         let next = a % b
         a = b
         b = next
     }
-    std.num.min(output / a, MAX_PHASES)
+    a
 }
 
 /// Prepare a stereo, rational-rate converter for positive integer Hz rates.
@@ -43,20 +49,34 @@ priv fn phase_count(input: u64, output: u64) -> u64 {
 /// between the rows of a bounded table.
 pub fn Resampler.prepare(source: u32, target: u32, quality: ResampleQuality) -> Option<Resampler> {
     if source == 0 || target == 0 { return .None }
-    let radius = if source == target { 0u64 } else if quality is .High { 96u64 } else { 32u64 }
+    let src = source.to_u64()
+    let dst = target.to_u64()
+    let radius = if src == dst { 0u64 } else if quality is .High { 96u64 } else { 32u64 }
     let width = radius * 2
-    let phases = phase_count(source.to_u64(), target.to_u64())
+    let g = gcd_u64(src, dst)
+    let in_step = src / g
+    let out_step = dst / g
+    let exact = out_step <= MAX_PHASES
+    let phases = if exact { out_step } else { MAX_PHASES }
+    let denom = if exact { out_step } else { dst }
+    let numer = if exact { in_step } else { src }
+    let step_whole = numer / denom
+    let step_rem = numer % denom
     let weights = Vec.filled((phases + 1) * width, 0.0f64)
     if width != 0 {
-        let cutoff = 0.96 * std.num.min(1.0, target.to_f64() / source.to_f64())
+        let cutoff = 0.96 * std.num.min(1.0, dst.to_f64() / src.to_f64())
         for i in 0..(phases + 1) {
             make_kernel(mut weights, i, phases, radius, cutoff)
         }
     }
     .Some(Resampler {
-        input_rate: source.to_u64(), output_rate: target.to_u64(), radius: radius,
-        phase: 0, phases: phases, need: radius + 1, next: 0, padding: 0, draining: false,
-        weights: move weights, history: Vec.filled(width, Frame.zero()),
+        input_rate: src, output_rate: dst, radius: radius, width: width,
+        phase: 0, phases: phases, exact: exact,
+        step_whole: step_whole, step_rem: step_rem,
+        need: radius + 1, next: 0, padding: 0, draining: false,
+        weights: move weights,
+        hist_l: Vec.filled(width * 2, 0.0f64),
+        hist_r: Vec.filled(width * 2, 0.0f64),
     })
 }
 
@@ -81,43 +101,295 @@ priv fn make_kernel(mut weights: Vec<f64>, phase: u64, phases: u64, radius: u64,
 /// Number of future input frames required to produce the first centered sample.
 pub fn Resampler.latency_input_frames(r: Resampler) -> u64 { r.radius }
 
+/// 2-way unrolled 2-wide SIMD FMA stereo dot product over contiguous slices of length `4 * blocks`.
+@inline
+priv fn convolve_simd(w: [f64], hl: [f64], hr: [f64]) -> Frame {
+    let blocks = w.len() / 4
+    if blocks == 0 || blocks > 268435456u64 { return Frame.zero() }
+    let need = blocks * 4
+    if w.len() < need || hl.len() < need || hr.len() < need { return Frame.zero() }
+
+    let al0 = std.simd.f64x2.splat(0.0)
+    let al1 = std.simd.f64x2.splat(0.0)
+    let ar0 = std.simd.f64x2.splat(0.0)
+    let ar1 = std.simd.f64x2.splat(0.0)
+
+    for b in 0..blocks {
+        let i = b * 4
+        let w0 = std.simd.f64x2.load_slice(w, i)
+        let w1 = std.simd.f64x2.load_slice(w, i + 2)
+        let l0 = std.simd.f64x2.load_slice(hl, i)
+        let l1 = std.simd.f64x2.load_slice(hl, i + 2)
+        al0 = std.simd.f64x2.fma(w0, l0, al0)
+        al1 = std.simd.f64x2.fma(w1, l1, al1)
+        let r0 = std.simd.f64x2.load_slice(hr, i)
+        let r1 = std.simd.f64x2.load_slice(hr, i + 2)
+        ar0 = std.simd.f64x2.fma(w0, r0, ar0)
+        ar1 = std.simd.f64x2.fma(w1, r1, ar1)
+    }
+
+    Frame {
+        left: std.simd.f64x2.reduce_add(std.simd.f64x2.add(al0, al1)),
+        right: std.simd.f64x2.reduce_add(std.simd.f64x2.add(ar0, ar1)),
+    }
+}
+
+/// Fused 2-output-frame convolution for step `d = 2` with shared history loads
+/// (bit-identical reduction tree to `convolve_simd`).
+@inline(never)
+priv fn convolve2_d2(w_a: [f64], w_b: [f64], hl: [f64], hr: [f64]) -> (Frame, Frame) {
+    let blocks = w_a.len() / 4
+    if blocks == 0 || blocks > 268435456u64 { return (Frame.zero(), Frame.zero()) }
+    let need = blocks * 4
+    if w_a.len() < need || w_b.len() < need || hl.len() < need + 2 || hr.len() < need + 2 {
+        return (Frame.zero(), Frame.zero())
+    }
+
+    let al0 = std.simd.f64x2.splat(0.0); let al1 = std.simd.f64x2.splat(0.0)
+    let ar0 = std.simd.f64x2.splat(0.0); let ar1 = std.simd.f64x2.splat(0.0)
+    let bl0 = std.simd.f64x2.splat(0.0); let bl1 = std.simd.f64x2.splat(0.0)
+    let br0 = std.simd.f64x2.splat(0.0); let br1 = std.simd.f64x2.splat(0.0)
+
+    let l_cur = std.simd.f64x2.load_slice(hl, 0)
+    let r_cur = std.simd.f64x2.load_slice(hr, 0)
+    for b in 0..blocks {
+        let i = b * 4
+        let wa0 = std.simd.f64x2.load_slice(w_a, i)
+        let wa1 = std.simd.f64x2.load_slice(w_a, i + 2)
+        let wb0 = std.simd.f64x2.load_slice(w_b, i)
+        let wb1 = std.simd.f64x2.load_slice(w_b, i + 2)
+
+        let l0 = l_cur
+        let l1 = std.simd.f64x2.load_slice(hl, i + 2)
+        let l2 = std.simd.f64x2.load_slice(hl, i + 4)
+        l_cur = l2
+        al0 = std.simd.f64x2.fma(wa0, l0, al0)
+        al1 = std.simd.f64x2.fma(wa1, l1, al1)
+        bl0 = std.simd.f64x2.fma(wb0, l1, bl0)
+        bl1 = std.simd.f64x2.fma(wb1, l2, bl1)
+
+        let r0 = r_cur
+        let r1 = std.simd.f64x2.load_slice(hr, i + 2)
+        let r2 = std.simd.f64x2.load_slice(hr, i + 4)
+        r_cur = r2
+        ar0 = std.simd.f64x2.fma(wa0, r0, ar0)
+        ar1 = std.simd.f64x2.fma(wa1, r1, ar1)
+        br0 = std.simd.f64x2.fma(wb0, r1, br0)
+        br1 = std.simd.f64x2.fma(wb1, r2, br1)
+    }
+
+    (
+        Frame {
+            left: std.simd.f64x2.reduce_add(std.simd.f64x2.add(al0, al1)),
+            right: std.simd.f64x2.reduce_add(std.simd.f64x2.add(ar0, ar1)),
+        },
+        Frame {
+            left: std.simd.f64x2.reduce_add(std.simd.f64x2.add(bl0, bl1)),
+            right: std.simd.f64x2.reduce_add(std.simd.f64x2.add(br0, br1)),
+        },
+    )
+}
+
+/// Fused 2-output-frame convolution for step `d = 2` with identical weights (e.g. 48 -> 24 kHz):
+/// halves both weight loads and history loads.
+@inline(never)
+priv fn convolve2_d2_same(w: [f64], hl: [f64], hr: [f64]) -> (Frame, Frame) {
+    let blocks = w.len() / 4
+    if blocks == 0 || blocks > 268435456u64 { return (Frame.zero(), Frame.zero()) }
+    let need = blocks * 4
+    if w.len() < need || hl.len() < need + 2 || hr.len() < need + 2 {
+        return (Frame.zero(), Frame.zero())
+    }
+
+    let al0 = std.simd.f64x2.splat(0.0); let al1 = std.simd.f64x2.splat(0.0)
+    let ar0 = std.simd.f64x2.splat(0.0); let ar1 = std.simd.f64x2.splat(0.0)
+    let bl0 = std.simd.f64x2.splat(0.0); let bl1 = std.simd.f64x2.splat(0.0)
+    let br0 = std.simd.f64x2.splat(0.0); let br1 = std.simd.f64x2.splat(0.0)
+
+    let l_cur = std.simd.f64x2.load_slice(hl, 0)
+    let r_cur = std.simd.f64x2.load_slice(hr, 0)
+    for b in 0..blocks {
+        let i = b * 4
+        let w0 = std.simd.f64x2.load_slice(w, i)
+        let w1 = std.simd.f64x2.load_slice(w, i + 2)
+
+        let l0 = l_cur
+        let l1 = std.simd.f64x2.load_slice(hl, i + 2)
+        let l2 = std.simd.f64x2.load_slice(hl, i + 4)
+        l_cur = l2
+        al0 = std.simd.f64x2.fma(w0, l0, al0)
+        al1 = std.simd.f64x2.fma(w1, l1, al1)
+        bl0 = std.simd.f64x2.fma(w0, l1, bl0)
+        bl1 = std.simd.f64x2.fma(w1, l2, bl1)
+
+        let r0 = r_cur
+        let r1 = std.simd.f64x2.load_slice(hr, i + 2)
+        let r2 = std.simd.f64x2.load_slice(hr, i + 4)
+        r_cur = r2
+        ar0 = std.simd.f64x2.fma(w0, r0, ar0)
+        ar1 = std.simd.f64x2.fma(w1, r1, ar1)
+        br0 = std.simd.f64x2.fma(w0, r1, br0)
+        br1 = std.simd.f64x2.fma(w1, r2, br1)
+    }
+
+    (
+        Frame {
+            left: std.simd.f64x2.reduce_add(std.simd.f64x2.add(al0, al1)),
+            right: std.simd.f64x2.reduce_add(std.simd.f64x2.add(ar0, ar1)),
+        },
+        Frame {
+            left: std.simd.f64x2.reduce_add(std.simd.f64x2.add(bl0, bl1)),
+            right: std.simd.f64x2.reduce_add(std.simd.f64x2.add(br0, br1)),
+        },
+    )
+}
+
+/// Fused 2-output-frame convolution for step `d = 1` with shared history loads.
+@inline(never)
+priv fn convolve2_d1(w_a: [f64], w_b: [f64], hl: [f64], hr: [f64]) -> (Frame, Frame) {
+    let blocks = w_a.len() / 4
+    if blocks == 0 || blocks > 268435456u64 { return (Frame.zero(), Frame.zero()) }
+    let need = blocks * 4
+    if w_a.len() < need || w_b.len() < need || hl.len() < need + 2 || hr.len() < need + 2 {
+        return (Frame.zero(), Frame.zero())
+    }
+
+    let al0 = std.simd.f64x2.splat(0.0); let al1 = std.simd.f64x2.splat(0.0)
+    let ar0 = std.simd.f64x2.splat(0.0); let ar1 = std.simd.f64x2.splat(0.0)
+    let bl0 = std.simd.f64x2.splat(0.0); let bl1 = std.simd.f64x2.splat(0.0)
+    let br0 = std.simd.f64x2.splat(0.0); let br1 = std.simd.f64x2.splat(0.0)
+
+    let l_cur = std.simd.f64x2.load_slice(hl, 0)
+    let r_cur = std.simd.f64x2.load_slice(hr, 0)
+    for b in 0..blocks {
+        let i = b * 4
+        let wa0 = std.simd.f64x2.load_slice(w_a, i)
+        let wa1 = std.simd.f64x2.load_slice(w_a, i + 2)
+        let wb0 = std.simd.f64x2.load_slice(w_b, i)
+        let wb1 = std.simd.f64x2.load_slice(w_b, i + 2)
+
+        let l0 = l_cur
+        let l1 = std.simd.f64x2.load_slice(hl, i + 2)
+        let l2 = std.simd.f64x2.load_slice(hl, i + 4)
+        l_cur = l2
+        let lb0 = std.simd.f64x2.from_array([std.simd.f64x2.lane(l0, 1), std.simd.f64x2.lane(l1, 0)])
+        let lb1 = std.simd.f64x2.from_array([std.simd.f64x2.lane(l1, 1), std.simd.f64x2.lane(l2, 0)])
+        al0 = std.simd.f64x2.fma(wa0, l0, al0)
+        al1 = std.simd.f64x2.fma(wa1, l1, al1)
+        bl0 = std.simd.f64x2.fma(wb0, lb0, bl0)
+        bl1 = std.simd.f64x2.fma(wb1, lb1, bl1)
+
+        let r0 = r_cur
+        let r1 = std.simd.f64x2.load_slice(hr, i + 2)
+        let r2 = std.simd.f64x2.load_slice(hr, i + 4)
+        r_cur = r2
+        let rb0 = std.simd.f64x2.from_array([std.simd.f64x2.lane(r0, 1), std.simd.f64x2.lane(r1, 0)])
+        let rb1 = std.simd.f64x2.from_array([std.simd.f64x2.lane(r1, 1), std.simd.f64x2.lane(r2, 0)])
+        ar0 = std.simd.f64x2.fma(wa0, r0, ar0)
+        ar1 = std.simd.f64x2.fma(wa1, r1, ar1)
+        br0 = std.simd.f64x2.fma(wb0, rb0, br0)
+        br1 = std.simd.f64x2.fma(wb1, rb1, br1)
+    }
+
+    (
+        Frame {
+            left: std.simd.f64x2.reduce_add(std.simd.f64x2.add(al0, al1)),
+            right: std.simd.f64x2.reduce_add(std.simd.f64x2.add(ar0, ar1)),
+        },
+        Frame {
+            left: std.simd.f64x2.reduce_add(std.simd.f64x2.add(bl0, bl1)),
+            right: std.simd.f64x2.reduce_add(std.simd.f64x2.add(br0, br1)),
+        },
+    )
+}
+
+/// Fused interpolated convolution for non-exact phase periods (reads history once).
+@inline
+priv fn convolve_lerp_simd(w_lo: [f64], w_hi: [f64], hl: [f64], hr: [f64], mix: f64) -> Frame {
+    let blocks = w_lo.len() / 4
+    if blocks == 0 || blocks > 268435456u64 { return Frame.zero() }
+    let need = blocks * 4
+    if w_lo.len() < need || w_hi.len() < need || hl.len() < need || hr.len() < need { return Frame.zero() }
+
+    let m = std.simd.f64x2.splat(mix)
+    let al0 = std.simd.f64x2.splat(0.0)
+    let al1 = std.simd.f64x2.splat(0.0)
+    let ar0 = std.simd.f64x2.splat(0.0)
+    let ar1 = std.simd.f64x2.splat(0.0)
+
+    for b in 0..blocks {
+        let i = b * 4
+        let wa0 = std.simd.f64x2.load_slice(w_lo, i)
+        let wb0 = std.simd.f64x2.load_slice(w_hi, i)
+        let w0 = std.simd.f64x2.fma(m, std.simd.f64x2.sub(wb0, wa0), wa0)
+        let wa1 = std.simd.f64x2.load_slice(w_lo, i + 2)
+        let wb1 = std.simd.f64x2.load_slice(w_hi, i + 2)
+        let w1 = std.simd.f64x2.fma(m, std.simd.f64x2.sub(wb1, wa1), wa1)
+
+        al0 = std.simd.f64x2.fma(w0, std.simd.f64x2.load_slice(hl, i), al0)
+        ar0 = std.simd.f64x2.fma(w0, std.simd.f64x2.load_slice(hr, i), ar0)
+        al1 = std.simd.f64x2.fma(w1, std.simd.f64x2.load_slice(hl, i + 2), al1)
+        ar1 = std.simd.f64x2.fma(w1, std.simd.f64x2.load_slice(hr, i + 2), ar1)
+    }
+
+    Frame {
+        left: std.simd.f64x2.reduce_add(std.simd.f64x2.add(al0, al1)),
+        right: std.simd.f64x2.reduce_add(std.simd.f64x2.add(ar0, ar1)),
+    }
+}
+
+@inline
 priv fn Resampler.push(mut r: Resampler, frame: Frame) {
-    r.history[r.next] = frame
-    r.next += 1
-    if r.next == r.history.len() { r.next = 0 }
+    let idx = r.next
+    let width = r.width
+    r.hist_l[idx] = frame.left
+    r.hist_l[idx + width] = frame.left
+    r.hist_r[idx] = frame.right
+    r.hist_r[idx + width] = frame.right
+    let next = idx + 1
+    r.next = if next == width { 0 } else { next }
     r.need -= 1
 }
 
+@inline
 priv fn Resampler.emit(mut r: Resampler) -> Frame {
-    let width = r.history.len()
-    let position = r.phase * r.phases
-    let base = position / r.output_rate * width
-    let between = position % r.output_rate
-    let y = r.convolve(base)
-    let next = r.phase + r.input_rate
-    r.need = next / r.output_rate
-    r.phase = next % r.output_rate
-    // Exact rational phases always land on a row.
-    if between == 0 { return y }
-    let after = r.convolve(base + width)
-    let mix = between.to_f64() / r.output_rate.to_f64()
-    Frame { left: y.left + mix * (after.left - y.left), right: y.right + mix * (after.right - y.right) }
-}
-
-priv fn Resampler.convolve(r: Resampler, base: u64) -> Frame {
-    let width = r.history.len()
-    let left = 0.0
-    let right = 0.0
-    let cursor = r.next
-    for i in 0..width {
-        let gain = r.weights[base + i]
-        let value = r.history[cursor]
-        left += gain * value.left
-        right += gain * value.right
-        cursor += 1
-        if cursor == width { cursor = 0 }
+    let width = r.width
+    let start = r.next
+    let hl = r.hist_l.view_of()[start..(start + width)]
+    let hr = r.hist_r.view_of()[start..(start + width)]
+    if r.exact {
+        let base = r.phase * width
+        let y = convolve_simd(r.weights.view_of()[base..(base + width)], hl, hr)
+        let need = r.step_whole
+        let phase = r.phase + r.step_rem
+        if phase >= r.phases {
+            phase -= r.phases
+            need += 1
+        }
+        r.need = need
+        r.phase = phase
+        return y
     }
-    Frame { left: left, right: right }
+    let position = r.phase * r.phases
+    let base = (position / r.output_rate) * width
+    let between = position % r.output_rate
+    let need = r.step_whole
+    let phase = r.phase + r.step_rem
+    if phase >= r.output_rate {
+        phase -= r.output_rate
+        need += 1
+    }
+    r.need = need
+    r.phase = phase
+    if between == 0 {
+        return convolve_simd(r.weights.view_of()[base..(base + width)], hl, hr)
+    }
+    let mix = between.to_f64() / r.output_rate.to_f64()
+    convolve_lerp_simd(
+        r.weights.view_of()[base..(base + width)],
+        r.weights.view_of()[(base + width)..(base + width * 2)],
+        hl, hr, mix,
+    )
 }
 
 /// Fill the caller's output slice or stop when more input is needed. Supply the
@@ -131,8 +403,94 @@ pub fn Resampler.process(mut r: Resampler, input: [Frame], mut output: [Frame]) 
     }
     let used = 0u64
     let made = 0u64
-    while made < output.len() {
-        while r.need > 0 && used < input.len() {
+    let in_len = input.len()
+    let out_len = output.len()
+    let width = r.width
+
+    // Fast path for exact rational rates: fuse pairs of adjacent output frames (d = 1 or d = 2)
+    // to share history loads (and weight loads when phases == 1).
+    if r.exact && width >= 4 && r.hist_l.len() >= width * 2 && r.hist_r.len() >= width * 2 {
+        while made < out_len {
+            while r.need > 0 && used < in_len {
+                r.push(input[used])
+                used += 1
+            }
+            if r.need != 0 { break }
+
+            // Compute next step `d` and check if we can fuse frame `made` and `made + 1`.
+            let d = r.step_whole
+            let phase_b = r.phase + r.step_rem
+            if phase_b >= r.phases {
+                phase_b -= r.phases
+                d += 1
+            }
+            let start0 = r.next
+            if made + 1 < out_len && (d == 1 || d == 2) && used + d <= in_len && start0 + 2 <= width {
+                let phase_a = r.phase
+                // Push the `d` frames separating output `made` and `made + 1` into mirrored history.
+                // Because `start0 + d <= width`, writing `start0..start0 + d` updates `[start0 + width..start0 + width + d]`
+                // without overwriting `[start0..start0 + width]`! Wait: writing `hist[start0]` overwrites `hist[start0]`!
+                // So compute from `start0` BEFORE overwriting `hist[start0]`: write into `[start0 + width + 0..d]` first!
+                for k in 0..d {
+                    let f = input[used + k]
+                    r.hist_l[start0 + width + k] = f.left
+                    r.hist_r[start0 + width + k] = f.right
+                }
+                let base_a = phase_a * width
+                let base_b = phase_b * width
+                let hl = r.hist_l.view_of()[start0..(start0 + width + 2)]
+                let hr = r.hist_r.view_of()[start0..(start0 + width + 2)]
+                let (y0, y1) = if d == 2 {
+                    if base_a == base_b {
+                        convolve2_d2_same(r.weights.view_of()[base_a..(base_a + width)], hl, hr)
+                    } else {
+                        convolve2_d2(
+                            r.weights.view_of()[base_a..(base_a + width)],
+                            r.weights.view_of()[base_b..(base_b + width)],
+                            hl, hr,
+                        )
+                    }
+                } else {
+                    convolve2_d1(
+                        r.weights.view_of()[base_a..(base_a + width)],
+                        r.weights.view_of()[base_b..(base_b + width)],
+                        hl, hr,
+                    )
+                }
+                // Now mirror those `d` frames into the lower half `[start0..start0 + d]` to keep ring invariant intact.
+                for k in 0..d {
+                    let f = input[used + k]
+                    r.hist_l[start0 + k] = f.left
+                    r.hist_r[start0 + k] = f.right
+                }
+                used += d
+                let next_idx = start0 + d
+                r.next = if next_idx == width { 0 } else { next_idx }
+
+                output[made] = y0
+                output[made + 1] = y1
+                made += 2
+
+                let need2 = r.step_whole
+                let phase2 = phase_b + r.step_rem
+                if phase2 >= r.phases {
+                    phase2 -= r.phases
+                    need2 += 1
+                }
+                r.need = need2
+                r.phase = phase2
+                continue
+            }
+
+            output[made] = r.emit()
+            made += 1
+        }
+        if used != 0 { r.padding = r.radius }
+        return Counts { consumed: used, written: made }
+    }
+
+    while made < out_len {
+        while r.need > 0 && used < in_len {
             r.push(input[used])
             used += 1
         }
@@ -164,7 +522,10 @@ pub fn Resampler.drain(mut r: Resampler, mut output: [Frame]) -> u64 {
 }
 
 pub fn Resampler.reset(mut r: Resampler) {
-    for i in 0..r.history.len() { r.history[i] = Frame.zero() }
+    for i in 0..r.hist_l.len() {
+        r.hist_l[i] = 0.0
+        r.hist_r[i] = 0.0
+    }
     r.phase = 0
     r.need = r.radius + 1
     r.next = 0
