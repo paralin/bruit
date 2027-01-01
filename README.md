@@ -11,8 +11,8 @@
 --------
 
 > **bruit extends [Blood]'s built-in `audio` package** with double-precision filters, look-ahead
-> limiting, studio effects, binaural placement, stereo time-stretch, and sound card I/O.
-> See [FEATURES.md](FEATURES.md) for the roadmap and design rules.
+> limiting, studio effects, binaural placement, stereo time-stretch, sound card I/O, and VST3
+> plugin hosting. See [FEATURES.md](FEATURES.md) for the roadmap and design rules.
 
 **bruit** is an MIT-licensed audio DSP library written in Blood. A *bruit* is the sound a doctor
 hears when blood rushes through a vessel, and it is also the French word for "noise".
@@ -387,13 +387,15 @@ workspace:
 | `stretch.blood`, `time_map.blood`, `onset.blood`, `formants.blood` | `Stretcher`, its curves, hit detection, and formant envelope |
 | `wav/` | `bruit.wav`: WAV reading and writing that keeps every checkpointed frame after a crash |
 | `device/` | `bruit.device`: sound card playback and recording through PortAudio |
+| `vst3/` | `bruit.vst3`: VST3 effect and instrument hosting over the VST 3.7/3.8 binary COM ABI |
 | `*_tests.blood` | accuracy, block-partition, and `@budget(max_heap_allocs: 0)` tests beside each file |
 | `examples/render/` | capability-free (`caps: []`) consumer with one timed render per group of processors |
 | `FEATURES.md` | roadmap, comparison with Blood's `audio` package, and DSP rules |
 
-Sound card playback and recording live in the separate `bruit.device` package, which has a small C
-layer over PortAudio. A program that only processes or renders audio depends only on
-`bruit` and never has to allow C code or device capabilities.
+Sound card playback and recording live in `bruit.device` (over PortAudio), and VST3 plugin
+hosting lives in `bruit.vst3` (a self-contained C11 COM host shim with no external SDK dependency).
+A program that only processes or renders audio depends only on `bruit` and never has to allow C
+code or device capabilities.
 
 ## Performance and accuracy
 
@@ -445,7 +447,8 @@ Accuracy verified in the test suite:
   `std.f64.MIN_POSITIVE` to `0.0` and rejects unstable poles during preparation. `Limiter` expects
   finite sample inputs.
 - **Pure Blood isolation.** `bruit` contains no C code and no external dependencies. Sound
-  card I/O lives in `bruit.device`, so offline tools never inherit C or device capabilities.
+  card I/O lives in `bruit.device` and VST3 plugin hosting lives in `bruit.vst3`, so offline DSP
+  tools never inherit C or device capabilities.
 - **Clean-room MIT.** Each algorithm comes from published papers and standards cited beside the
   code, without reading, copying, or translating GPL or LGPL audio code.
 

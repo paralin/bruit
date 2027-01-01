@@ -52,6 +52,7 @@ package already has, so that we reuse it or improve it upstream first.
 | Convolution | Mix control, and converts the impulse response to the stream's rate | Yes, without these two |
 | Binaural placement | Puts a sound at a point around the head, with room reflections | None |
 | Sample-exact events | Applies a control change or note on an exact sample | Inside `Studio` |
+| VST3 plugin hosting | Loads `.vst3` effects and instruments with sample-accurate automation, MIDI, transport, and state | None |
 
 ## Third: time and pitch
 
@@ -82,7 +83,3 @@ These read a whole recording, so they may allocate.
 - Read and write AIFF, Ogg Vorbis and MP3. FLAC is in Blood's `flac` package.
 - Read AAC and other formats through the system's decoder.
 - MIDI input.
-
-## Not planned
-
-- Hosting VST3 and Audio Unit plugins. This would be a separate project.

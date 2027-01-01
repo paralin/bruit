@@ -1,0 +1,5 @@
+Package {
+    name: "verify_vst3"
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "bruit.vst3", source: .Path { path: ".." }, allow_ffi: true }]
+}

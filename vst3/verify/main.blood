@@ -1,0 +1,57 @@
+namespace verify_vst3
+
+priv fn check_bundle(path: str) needs { std.sys.Stdio, bruit.vst3.Native } fails { bruit.vst3.Vst3Error, std.sys.IoError } {
+    let classes = bruit.vst3.probe(path)?
+    for i in 0..classes.len() {
+        let c = classes[i]
+        std.sys.Stdio.write_out("${path} ${c.id} ${c.name} [${c.category}] (${c.subcategories}) vendor=${c.vendor}\n")?
+        if c.category != "Audio Module Class" { continue }
+        let plugin = bruit.vst3.Plugin.open(path, c.id, 48000, 256, .Realtime)?
+        let res = exercise(mut plugin)
+        plugin.close()?
+        match res {
+            .Ok(()) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn exercise(mut plugin: bruit.vst3.Plugin) -> Result<(), bruit.vst3.Vst3Error> needs { bruit.vst3.Native } {
+    let input = Vec.filled(512, 0.0f64)
+    input[0] = 0.5
+    input[1] = 0.5
+    let output = Vec.filled(512, 0.0f64)
+    let frames = plugin.process_f64(input.view_of(), mut output)
+    if frames != 256 { return .Err(bruit.vst3.Vst3Error { code: -101 }) }
+    let state = plugin.get_state() catch { e => return .Err(e) }
+    if state.len() > 0 {
+        plugin.set_state(state.view_of()) catch { e => return .Err(e) }
+    }
+    .Ok(())
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { bruit.vst3.Vst3Error, std.sys.IoError } {
+    let argv = std.os.args()
+    provide { bruit.vst3.Native } {
+        if argv.len() > 0 {
+            for i in 0..argv.len() {
+                check_bundle(argv[i])?
+            }
+        } else {
+            let paths = bruit.vst3.scan_paths()?
+            for i in 0..paths.len() {
+                let path = paths[i]
+                let classes = bruit.vst3.probe(path) catch {
+                    bruit.vst3.Vst3Error { code } => {
+                        std.sys.Stdio.eprintln("${path}: probe failed (code ${code})")
+                        continue
+                    }
+                }
+                for j in 0..classes.len() {
+                    let c = classes[j]
+                    std.sys.Stdio.write_out("${path} ${c.id} ${c.name} [${c.category}]\n")?
+                }
+            }
+        }
+    }
+}

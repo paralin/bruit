@@ -1,0 +1,231 @@
+namespace bruit.vst3
+
+@budget(max_heap_allocs: 0)
+priv fn render_f64_zero_alloc(
+    mut plugin: Plugin,
+    input: [f64],
+    mut output: [f64],
+) -> u64 needs { Native } {
+    plugin.process_f64(input, mut output)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_f64_automated_zero_alloc(
+    mut plugin: Plugin,
+    param_id: u32,
+    offset: i32,
+    value: f64,
+    input: [f64],
+    mut output: [f64],
+) -> u64 needs { Native } {
+    let _ = plugin.queue_param(param_id, offset, value)
+    plugin.process_f64(input, mut output)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_synth_zero_alloc(
+    mut plugin: Plugin,
+    input: [f32],
+    mut output: [f32],
+) -> u64 needs { Native } {
+    plugin.set_transport(Transport { tempo: 144.0, time_sig_num: 4, time_sig_den: 4, playing: true })
+    // Queue events deliberately out of chronological order to verify sorting by sample_offset.
+    let _ = plugin.queue_note_off(180, 0, 69, 0.0f32, 1)
+    let _ = plugin.queue_poly_pressure(100, 0, 69, 0.25f32, 1)
+    let _ = plugin.queue_note_on(20, 0, 69, 0.5f32, 1)
+    plugin.process_f32(input, mut output)
+}
+
+priv fn check_delay_effect(mut plugin: Plugin) -> Result<Vec<u8>, Vst3Error> needs { Native } {
+    let layout = plugin.bus_layout()
+    assert layout.input_channels == 2
+    assert layout.output_channels == 2
+    assert !layout.has_event_input
+    assert layout.uses_f64
+    assert plugin.latency_frames() == 32
+    assert match plugin.tail() { .Finite(n) => n == 32, .Infinite => false }
+    assert plugin.param_count() == 2
+
+    let p0 = try { plugin.param_info(0)? } catch { e => return .Err(e) }
+    let p1 = try { plugin.param_info(1)? } catch { e => return .Err(e) }
+    assert p0.id == 0 && p0.title == "Gain" && p0.units == "x" && p0.can_automate
+    assert p1.id == 1 && p1.title == "Invert R" && p1.step_count == 1
+
+    // Impulse at frame 0 with gain 0.75 (linear 1.5x) and right invert = 1.0 lands at frame 32.
+    assert plugin.set_param(0, 0.75)
+    assert plugin.set_param(1, 1.0)
+    let input = Vec.filled(128 * 2, 0.0f64)
+    input[0] = 0.5
+    input[1] = 0.25
+    let out_whole = Vec.filled(128 * 2, 0.0f64)
+    assert render_f64_zero_alloc(mut plugin, input.view_of(), mut out_whole) == 128
+    for i in 0u64..32u64 {
+        assert out_whole[2 * i] == 0.0
+        assert out_whole[2 * i + 1] == 0.0
+    }
+    assert (out_whole[64] - 0.75).abs() < 1.0e-12
+    assert (out_whole[65] - (-0.375)).abs() < 1.0e-12
+    assert out_whole[66] == 0.0
+
+    // Empty input slice on an effect returns 0 frames without touching stale input.
+    let empty_in = Vec.filled(0, 0.0f64)
+    let empty_out = Vec.filled(64 * 2, 0.0f64)
+    assert render_f64_zero_alloc(mut plugin, empty_in.view_of(), mut empty_out) == 0
+
+    // Reset clears delay line; uneven block splits reproduce bit-identical samples.
+    plugin.reset() catch { e => return .Err(e) }
+    let out_split = Vec.filled(128 * 2, 0.0f64)
+    let splits = [17u64, 53u64, 58u64]
+    let pos = 0u64
+    for si in 0u64..3u64 {
+        let take = splits[si]
+        let sub_in = input.view_of()[(2 * pos)..(2 * (pos + take))]
+        let sub_out = Vec.filled(2 * take, 0.0f64)
+        assert render_f64_zero_alloc(mut plugin, sub_in, mut sub_out) == take
+        for j in 0..(2 * take) { out_split[2 * pos + j] = sub_out[j] }
+        pos += take
+    }
+    for i in 0..(128 * 2) {
+        assert out_split[i] == out_whole[i]
+    }
+
+    // Sample-accurate parameter automation WITHOUT an offset-0 set_param in the same block:
+    // set gain=0.5 (1.0x) on a warmup block, then queue_param(0, 80, 0.25) across the 64-frame chunk.
+    plugin.reset() catch { e => return .Err(e) }
+    assert plugin.set_param(0, 0.5)
+    assert plugin.set_param(1, 0.0)
+    let warmup_in = Vec.filled(32 * 2, 0.0f64)
+    let warmup_out = Vec.filled(32 * 2, 0.0f64)
+    assert render_f64_zero_alloc(mut plugin, warmup_in.view_of(), mut warmup_out) == 32
+
+    let ones = Vec.filled(160 * 2, 1.0f64)
+    let auto_out = Vec.filled(160 * 2, 0.0f64)
+    assert render_f64_automated_zero_alloc(mut plugin, 0, 80, 0.25, ones.view_of(), mut auto_out) == 160
+    assert (auto_out[2 * 111] - 1.0).abs() < 1.0e-12
+    assert (auto_out[2 * 112] - 0.5).abs() < 1.0e-12
+
+    // Save state.
+    assert plugin.set_param(0, 0.8)
+    assert plugin.set_param(1, 1.0)
+    let saved = try { plugin.get_state()? } catch { e => return .Err(e) }
+    assert saved.len() > 8
+    .Ok(move saved)
+}
+
+priv fn check_split_effect(mut split: Plugin) -> Result<Vec<u8>, Vst3Error> needs { Native } {
+    assert split.param_count() == 1
+    let info = try { split.param_info(0)? } catch { e => return .Err(e) }
+    assert info.id == 7 && info.title == "Scale"
+    assert (split.get_param(7) - 0.25).abs() < 1.0e-12
+
+    assert split.set_param(7, 0.6)
+    let inp = Vec.filled(64 * 2, 0.5f64)
+    let out = Vec.filled(64 * 2, 0.0f64)
+    assert render_f64_zero_alloc(mut split, inp.view_of(), mut out) == 64
+    assert (out[0] - 0.3).abs() < 1.0e-12
+    assert (out[1] - 0.3).abs() < 1.0e-12
+
+    // Split fixture emits >64 KiB (70,008 bytes + 8 byte header) to verify dynamic state resizing.
+    let saved = try { split.get_state()? } catch { e => return .Err(e) }
+    assert saved.len() > 65536
+    .Ok(move saved)
+}
+
+test "probe enumerates fixture audio classes and metadata" {
+    provide { Native } {
+        let classes = probe("@fixture")?
+        assert classes.len() == 4
+        assert classes[0].name == "Bruit Fixture Delay"
+        assert classes[0].category == "Audio Module Class"
+        assert classes[0].subcategories == "Fx|Delay"
+        assert classes[0].vendor == "bruit"
+        assert classes[0].version == "1.0.0"
+        assert std.bytes.of_str(classes[0].id).len() == 32
+        assert classes[1].name == "Bruit Fixture Synth"
+        assert classes[1].subcategories == "Instrument|Synth"
+        assert classes[2].name == "Bruit Fixture Split"
+        assert classes[3].category == "Component Controller Class"
+    }
+}
+
+test "single-component stereo effect: latency, zero-alloc process, block-size invariance, automation, state and reset" {
+    provide { Native } {
+        let plugin = Plugin.open("@fixture", "", 48000, 64, .Offline)?
+        let res = check_delay_effect(mut plugin)
+        plugin.close()?
+        let saved = match move res {
+            .Ok(b) => move b,
+            .Err(e) => fail e,
+        }
+
+        let clone_p = Plugin.open("@fixture", "", 48000, 64, .Offline)?
+        let restore_err: Option<Vst3Error> = try { clone_p.set_state(saved.view_of())?; .None } catch { e => .Some(e) }
+        let g0 = clone_p.get_param(0)
+        let g1 = clone_p.get_param(1)
+        clone_p.close()?
+        match restore_err {
+            .Some(e) => fail e,
+            .None => {}
+        }
+        assert (g0 - 0.8).abs() < 1.0e-12
+        assert (g1 - 1.0).abs() < 1.0e-12
+    }
+}
+
+test "32-bit MIDI synth instrument: unsorted NoteOn/PolyPressure/NoteOff and transport tempo" {
+    provide { Native } {
+        let classes = probe("@fixture")?
+        let synth = Plugin.open("@fixture", classes[1].id, 48000, 128, .Realtime)?
+        let layout = synth.bus_layout()
+        assert layout.input_channels == 0
+        assert layout.output_channels == 2
+        assert layout.has_event_input
+        assert !layout.uses_f64
+        assert match synth.tail() { .Infinite => true, .Finite(_) => false }
+
+        let empty_in = Vec.filled(0, 0.0f32)
+        let out = Vec.filled(256 * 2, 0.0f32)
+        assert render_synth_zero_alloc(mut synth, empty_in.view_of(), mut out) == 256
+        let tempo_norm = synth.get_param(100)
+        synth.close()?
+
+        assert (tempo_norm - 144.0 / 240.0).abs() < 1.0e-6
+        for i in 0u64..20u64 { assert out[2 * i] == 0.0f32 }
+        let peak_a = 0.0f64
+        for i in 20u64..100u64 { peak_a = std.num.max(peak_a, out[2 * i].to_f64().abs()) }
+        assert (peak_a - 0.5).abs() < 0.02
+        let peak_b = 0.0f64
+        for i in 100u64..180u64 { peak_b = std.num.max(peak_b, out[2 * i].to_f64().abs()) }
+        assert (peak_b - 0.25).abs() < 0.02
+        for i in 180u64..256u64 { assert out[2 * i] == 0.0f32 }
+    }
+}
+
+test "split-component multi-bus plugin connects controller, syncs >64 KiB state and scales audio" {
+    provide { Native } {
+        let classes = probe("@fixture")?
+        let split = Plugin.open("@fixture", classes[2].id, 48000, 128, .Offline)?
+        let res = check_split_effect(mut split)
+        split.close()?
+        let saved = match move res {
+            .Ok(b) => move b,
+            .Err(e) => fail e,
+        }
+
+        let split2 = Plugin.open("@fixture", classes[2].id, 48000, 128, .Offline)?
+        let restore_err: Option<Vst3Error> = try { split2.set_state(saved.view_of())?; .None } catch { e => .Some(e) }
+        let scale_v = split2.get_param(7)
+        split2.close()?
+        match restore_err {
+            .Some(e) => fail e,
+            .None => {}
+        }
+        assert (scale_v - 0.6).abs() < 1.0e-12
+    }
+}
+
+test "scan_paths completes cleanly" {
+    provide { Native } {
+        let _ = scan_paths()?
+    }
+}

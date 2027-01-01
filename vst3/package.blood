@@ -1,0 +1,10 @@
+Package {
+    name: "bruit.vst3"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bruit_vst3_*"]
+        common: Link { c_sources: ["vst3_host.c", "vst3_fixture.c"] }
+        macos: Link { c_flags: ["-std=c11"] }
+        linux: Link { c_flags: ["-std=c11", "-D_GNU_SOURCE", "-pthread"], ld_flags: ["-pthread"], libs: ["dl", "m"] }
+    }
+}

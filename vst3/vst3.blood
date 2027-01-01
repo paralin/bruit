@@ -1,0 +1,319 @@
+/// Host VST3 audio effects and instruments over the published VST 3.7/3.8 binary COM ABI.
+///
+/// Prepare a plugin once with `Plugin.open`, then process stereo audio blocks with
+/// zero Blood heap allocations (`@budget(max_heap_allocs: 0)`). The linear `Plugin`
+/// handle enforces teardown through `Plugin.close`.
+namespace bruit.vst3
+
+pub extern service Native {
+    fn scan(mut out: [u8]) -> i32 = "bruit_vst3_scan"
+    fn class_count(path: [u8]) -> i32 = "bruit_vst3_class_count"
+    fn class_info(
+        path: [u8], index: i32,
+        mut id_out: [u8], mut name_out: [u8], mut cat_out: [u8],
+        mut subcat_out: [u8], mut vendor_out: [u8], mut ver_out: [u8],
+        mut lens_out: [u32],
+    ) -> i32 = "bruit_vst3_class_info"
+    fn open(
+        path: [u8], cid: [u8], rate: u32, max_block: u32, offline: i32,
+        mut handle_out: u64,
+    ) -> i32 = "bruit_vst3_open"
+    fn close(handle: u64) -> i32 = "bruit_vst3_close"
+    fn set_transport(handle: u64, tempo: f64, num: i32, den: i32, playing: i32) = "bruit_vst3_set_transport"
+    fn queue_param(handle: u64, param_id: u32, sample_offset: i32, value: f64) -> i32 = "bruit_vst3_queue_param"
+    fn queue_note_on(handle: u64, sample_offset: i32, channel: i32, pitch: i32, velocity: f32, note_id: i32) -> i32 = "bruit_vst3_queue_note_on"
+    fn queue_note_off(handle: u64, sample_offset: i32, channel: i32, pitch: i32, velocity: f32, note_id: i32) -> i32 = "bruit_vst3_queue_note_off"
+    fn queue_poly_pressure(handle: u64, sample_offset: i32, channel: i32, pitch: i32, pressure: f32, note_id: i32) -> i32 = "bruit_vst3_queue_poly_pressure"
+    fn process_f64(handle: u64, input: [f64], mut output: [f64]) -> u64 = "bruit_vst3_process_f64"
+    fn process_f32(handle: u64, input: [f32], mut output: [f32]) -> u64 = "bruit_vst3_process_f32"
+    fn param_count(handle: u64) -> i32 = "bruit_vst3_param_count"
+    fn param_info(
+        handle: u64, index: i32,
+        mut id_out: u32,
+        mut title_out: [u8], mut units_out: [u8],
+        mut step_count_out: i32, mut default_out: f64, mut flags_out: u32,
+        mut lens_out: [u32],
+    ) -> i32 = "bruit_vst3_param_info"
+    fn get_param(handle: u64, param_id: u32) -> f64 = "bruit_vst3_get_param"
+    fn set_param(handle: u64, param_id: u32, value: f64) -> i32 = "bruit_vst3_set_param"
+    fn latency(handle: u64) -> u32 = "bruit_vst3_latency"
+    fn tail(handle: u64) -> u32 = "bruit_vst3_tail"
+    fn info(handle: u64, mut in_ch: u32, mut out_ch: u32, mut has_events: u32, mut uses_f64: u32) = "bruit_vst3_info"
+    fn reset(handle: u64) -> i32 = "bruit_vst3_reset"
+    fn get_state(handle: u64, mut out: [u8]) -> i32 = "bruit_vst3_get_state"
+    fn set_state(handle: u64, data: [u8]) -> i32 = "bruit_vst3_set_state"
+}
+
+@derive(Copy)
+pub enum ProcessMode { Realtime, Offline }
+
+@derive(Copy)
+pub enum Tail {
+    Finite(u64),
+    Infinite,
+}
+
+@derive(Copy)
+pub struct Vst3Error {
+    pub code: i32,
+}
+
+pub struct PluginClass {
+    pub id: str,
+    pub name: str,
+    pub category: str,
+    pub subcategories: str,
+    pub vendor: str,
+    pub version: str,
+}
+
+pub struct ParamInfo {
+    pub id: u32,
+    pub title: str,
+    pub units: str,
+    pub step_count: i32,
+    pub default_normalized: f64,
+    pub can_automate: bool,
+    pub is_bypass: bool,
+}
+
+@derive(Copy)
+pub struct Transport {
+    pub tempo: f64,
+    pub time_sig_num: i32,
+    pub time_sig_den: i32,
+    pub playing: bool,
+}
+
+@derive(Copy)
+pub struct BusLayout {
+    pub input_channels: u32,
+    pub output_channels: u32,
+    pub has_event_input: bool,
+    pub uses_f64: bool,
+}
+
+pub linear struct Plugin {
+    handle: u64,
+}
+
+priv fn slice_str(bytes: [u8], n: u32) -> str {
+    let take = std.num.min(n.to_u64(), bytes.len())
+    std.text.from_utf8_slice(bytes[0..take]) catch { std.Malformed { .. } => "invalid-utf8" }
+}
+
+/// Scan the operating system's standard VST3 plugin directories for `.vst3` bundles.
+pub fn scan_paths() -> Vec<str> needs { Native } fails { Vst3Error } {
+    let buf = Vec.filled(65536, 0u8)
+    let n = Native.scan(mut buf)
+    if n < 0 { fail Vst3Error { code: n } }
+    let out = Vec.with_capacity<str>(16)
+    let len = n.to_u64()
+    let pos = 0u64
+    let view_b = buf.view_of()
+    while pos < len {
+        let end = pos
+        while end < len && view_b[end] != 10u8 { end += 1 }
+        if end > pos {
+            let line = std.text.from_utf8_slice(view_b[pos..end]) catch {
+                std.Malformed { .. } => fail Vst3Error { code: -100 }
+            }
+            out.push(move line)
+        }
+        pos = end + 1
+    }
+    move out
+}
+
+/// Inspect all factory classes exported by a `.vst3` bundle (or `"@fixture"`).
+pub fn probe(path: str) -> Vec<PluginClass> needs { Native } fails { Vst3Error } {
+    let pbytes = std.bytes.of_str(path)
+    let count = Native.class_count(pbytes.view_of())
+    if count < 0 { fail Vst3Error { code: count } }
+    let out = Vec.with_capacity<PluginClass>(count.to_u64())
+    let id_b = Vec.filled(64, 0u8)
+    let name_b = Vec.filled(256, 0u8)
+    let cat_b = Vec.filled(128, 0u8)
+    let sub_b = Vec.filled(256, 0u8)
+    let ven_b = Vec.filled(256, 0u8)
+    let ver_b = Vec.filled(128, 0u8)
+    let lens = Vec.filled(6, 0u32)
+    for i in 0..count.to_u64() {
+        let rc = Native.class_info(
+            pbytes.view_of(), i.to_i32(),
+            mut id_b, mut name_b, mut cat_b, mut sub_b, mut ven_b, mut ver_b, mut lens,
+        )
+        if rc != 0 { fail Vst3Error { code: rc } }
+        out.push(PluginClass {
+            id: slice_str(id_b.view_of(), lens[0]),
+            name: slice_str(name_b.view_of(), lens[1]),
+            category: slice_str(cat_b.view_of(), lens[2]),
+            subcategories: slice_str(sub_b.view_of(), lens[3]),
+            vendor: slice_str(ven_b.view_of(), lens[4]),
+            version: slice_str(ver_b.view_of(), lens[5]),
+        })
+    }
+    move out
+}
+
+/// Open and prepare one VST3 plugin instance. Pass `class_id: ""` to select the
+/// first `Audio Module Class` exported by the bundle.
+pub fn Plugin.open(
+    path: str,
+    class_id: str,
+    rate: u32,
+    max_block: u32,
+    mode: ProcessMode,
+) -> Plugin needs { Native } fails { Vst3Error } {
+    let pbytes = std.bytes.of_str(path)
+    let cbytes = std.bytes.of_str(class_id)
+    let handle = 0u64
+    let offline = if mode is .Offline { 1i32 } else { 0i32 }
+    let rc = Native.open(pbytes.view_of(), cbytes.view_of(), rate, max_block, offline, mut handle)
+    if rc != 0 { fail Vst3Error { code: rc } }
+    Plugin { handle: handle }
+}
+
+/// Update musical transport state reported in `ProcessContext` on subsequent blocks.
+pub fn Plugin.set_transport(mut plugin: Plugin, t: Transport) needs { Native } {
+    Native.set_transport(plugin.handle, t.tempo, t.time_sig_num, t.time_sig_den, if t.playing { 1i32 } else { 0i32 })
+}
+
+/// Queue a sample-accurate normalized parameter change (`0.0..=1.0`) for the next block.
+/// Real-time safe: performs no controller calls, locks, or allocations.
+pub fn Plugin.queue_param(mut plugin: Plugin, param_id: u32, sample_offset: i32, normalized: f64) -> bool needs { Native } {
+    Native.queue_param(plugin.handle, param_id, sample_offset, normalized) == 0
+}
+
+/// Queue a sample-accurate MIDI note-on event for the next block.
+pub fn Plugin.queue_note_on(mut plugin: Plugin, sample_offset: i32, channel: i32, pitch: i32, velocity: f32, note_id: i32) -> bool needs { Native } {
+    Native.queue_note_on(plugin.handle, sample_offset, channel, pitch, velocity, note_id) == 0
+}
+
+/// Queue a sample-accurate MIDI note-off event for the next block.
+pub fn Plugin.queue_note_off(mut plugin: Plugin, sample_offset: i32, channel: i32, pitch: i32, velocity: f32, note_id: i32) -> bool needs { Native } {
+    Native.queue_note_off(plugin.handle, sample_offset, channel, pitch, velocity, note_id) == 0
+}
+
+/// Queue a sample-accurate polyphonic aftertouch event for the next block.
+pub fn Plugin.queue_poly_pressure(mut plugin: Plugin, sample_offset: i32, channel: i32, pitch: i32, pressure: f32, note_id: i32) -> bool needs { Native } {
+    Native.queue_poly_pressure(plugin.handle, sample_offset, channel, pitch, pressure, note_id) == 0
+}
+
+/// Process interleaved stereo `f64` samples (`[L0, R0, L1, R1, ...]`).
+/// For mono-input plugins, the host downmixes stereo input with `0.5 * (L + R)`; for
+/// mono-output plugins, the host duplicates channel 0 to both output channels.
+/// Returns the number of stereo frames processed. Allocates zero heap memory.
+pub fn Plugin.process_f64(mut plugin: Plugin, input: [f64], mut output: [f64]) -> u64 needs { Native } {
+    Native.process_f64(plugin.handle, input, mut output)
+}
+
+/// Process interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`).
+/// For mono-input plugins, the host downmixes stereo input with `0.5 * (L + R)`; for
+/// mono-output plugins, the host duplicates channel 0 to both output channels.
+/// Returns the number of stereo frames processed. Allocates zero heap memory.
+pub fn Plugin.process_f32(mut plugin: Plugin, input: [f32], mut output: [f32]) -> u64 needs { Native } {
+    Native.process_f32(plugin.handle, input, mut output)
+}
+
+pub fn Plugin.param_count(plugin: Plugin) -> u64 needs { Native } {
+    let n = Native.param_count(plugin.handle)
+    if n < 0 { 0u64 } else { n.to_u64() }
+}
+
+pub fn Plugin.param_info(plugin: Plugin, index: u64) -> ParamInfo needs { Native } fails { Vst3Error } {
+    if index > 2147483647u64 { fail Vst3Error { code: -1 } }
+    let id = 0u32
+    let title_b = Vec.filled(256, 0u8)
+    let units_b = Vec.filled(256, 0u8)
+    let steps = 0i32
+    let def_v = 0.0f64
+    let flags = 0u32
+    let lens = Vec.filled(2, 0u32)
+    let rc = Native.param_info(
+        plugin.handle, index.to_i32(),
+        mut id, mut title_b, mut units_b, mut steps, mut def_v, mut flags, mut lens,
+    )
+    if rc != 0 { fail Vst3Error { code: rc } }
+    ParamInfo {
+        id: id,
+        title: slice_str(title_b.view_of(), lens[0]),
+        units: slice_str(units_b.view_of(), lens[1]),
+        step_count: steps,
+        default_normalized: def_v,
+        can_automate: (flags & 1u32) != 0u32,
+        is_bypass: (flags & 65536u32) != 0u32,
+    }
+}
+
+pub fn Plugin.get_param(plugin: Plugin, param_id: u32) -> f64 needs { Native } {
+    Native.get_param(plugin.handle, param_id)
+}
+
+/// Set a normalized parameter (`0.0..=1.0`) on the control thread: updates the
+/// controller and queues an offset-0 change for the next audio block.
+pub fn Plugin.set_param(mut plugin: Plugin, param_id: u32, normalized: f64) -> bool needs { Native } {
+    Native.set_param(plugin.handle, param_id, normalized) == 0
+}
+
+pub fn Plugin.latency_frames(plugin: Plugin) -> u64 needs { Native } {
+    Native.latency(plugin.handle).to_u64()
+}
+
+pub fn Plugin.tail(plugin: Plugin) -> Tail needs { Native } {
+    let t = Native.tail(plugin.handle)
+    if t == 0xffffffffu32 { .Infinite } else { .Finite(t.to_u64()) }
+}
+
+pub fn Plugin.bus_layout(plugin: Plugin) -> BusLayout needs { Native } {
+    let in_ch = 0u32
+    let out_ch = 0u32
+    let has_ev = 0u32
+    let uses_f64 = 0u32
+    Native.info(plugin.handle, mut in_ch, mut out_ch, mut has_ev, mut uses_f64)
+    BusLayout {
+        input_channels: in_ch,
+        output_channels: out_ch,
+        has_event_input: has_ev != 0u32,
+        uses_f64: uses_f64 != 0u32,
+    }
+}
+
+/// Deactivate and reactivate the plugin to clear internal delay/filter state and reset transport position.
+pub fn Plugin.reset(mut plugin: Plugin) needs { Native } fails { Vst3Error } {
+    let rc = Native.reset(plugin.handle)
+    if rc != 0 { fail Vst3Error { code: rc } }
+}
+
+/// Serialize component and controller state into an opaque byte blob.
+pub fn Plugin.get_state(plugin: Plugin) -> Vec<u8> needs { Native } fails { Vst3Error } {
+    let buf = Vec.filled(4096, 0u8)
+    let n = Native.get_state(plugin.handle, mut buf)
+    if n < 0 { fail Vst3Error { code: n } }
+    let need = n.to_u64()
+    if need > buf.len() {
+        let big = Vec.filled(need, 0u8)
+        let n2 = Native.get_state(plugin.handle, mut big)
+        if n2 < 0 { fail Vst3Error { code: n2 } }
+        if n2.to_u64() > big.len() { fail Vst3Error { code: -2 } }
+        let out = Vec.with_capacity<u8>(n2.to_u64())
+        for i in 0..n2.to_u64() { out.push(big[i]) }
+        return move out
+    }
+    let out = Vec.with_capacity<u8>(need)
+    for i in 0..need { out.push(buf[i]) }
+    move out
+}
+
+/// Restore component and controller state from a blob previously returned by `get_state`.
+pub fn Plugin.set_state(mut plugin: Plugin, state: [u8]) needs { Native } fails { Vst3Error } {
+    let rc = Native.set_state(plugin.handle, state)
+    if rc != 0 { fail Vst3Error { code: rc } }
+}
+
+/// Stop processing, deactivate, terminate, release COM interfaces, and unload the module.
+pub fn Plugin.close(move plugin: Plugin) needs { Native } fails { Vst3Error } {
+    let rc = Native.close(plugin.handle)
+    let Plugin { .. } = move plugin
+    if rc != 0 { fail Vst3Error { code: rc } }
+}
