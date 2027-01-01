@@ -64,6 +64,9 @@ Features:
   and flush streams cleanly.
 - **Pure Blood DSP package.** The `bruit` package has no C code and no external dependencies beyond
   Blood's standard library.
+- **VST3 plugin hosting.** The separate [`bruit.vst3`](vst3/README.md) sub-package scans, loads,
+  and runs `.vst3` effects and instruments over the VST 3.7/3.8 binary COM ABI with zero external
+  SDK dependencies and zero render-path allocations or locks.
 
 ## Getting started
 
@@ -332,6 +335,56 @@ while true {
 - `latency_input_frames()` reports the source frames needed before the first output frame, about
   0.18 s for a constant ratio near one. The stretcher does its work in bursts, one hop at a time.
 
+### VST3 plugin hosting
+
+The separate [`bruit.vst3`](vst3/README.md) sub-package hosts `.vst3` audio effects and MIDI
+instruments over the published VST 3.7/3.8 binary COM ABI with no external SDK dependency. Add it
+with `allow_ffi: true` so the pure-Blood `bruit` core stays free of C code:
+
+```blood
+Package {
+    name: "host"
+    caps: []
+    deps: [Dep { name: "bruit.vst3", source: .Path { path: "vst3" }, allow_ffi: true }]
+}
+```
+
+Open a bundle once off the audio thread, then queue sample-accurate automation or MIDI events and
+process interleaved stereo blocks inside a zero-allocation budget:
+
+```blood
+provide { bruit.vst3.Native } {
+    let paths = bruit.vst3.scan_paths()?
+    let classes = bruit.vst3.probe(paths[0])?
+    let plugin = bruit.vst3.Plugin.open(paths[0], classes[0].id, 48000, 256, .Realtime)?
+
+    let input = Vec.filled(256 * 2, 0.0f64)
+    let output = Vec.filled(256 * 2, 0.0f64)
+    let _ = plugin.queue_param(0, 64, 0.75)
+    let frames = plugin.process_f64(input.view_of(), mut output)
+    plugin.close()?
+}
+```
+
+- `scan_paths()` searches standard OS VST3 directories, and `probe(path)` lists every exported
+  factory class with its 32-character hex class ID, category, subcategories, vendor, and version.
+- `Plugin.open(path, class_id, rate, max_block, mode)` wires single-component and split-component
+  controllers, negotiates multi-bus layouts (deactivating aux buses), and selects 64-bit
+  `kSample64` processing when the plugin supports it, falling back to 32-bit `kSample32`. Pass
+  `class_id: ""` to open the first `Audio Module Class`.
+- `process_f64` and `process_f32` accept interleaved stereo slices (`[L0, R0, L1, R1, ...]`), slice
+  queued parameter changes and sorted MIDI events (`queue_note_on`, `queue_note_off`,
+  `queue_poly_pressure`) across `max_block` chunks, and allocate zero heap memory and take zero
+  locks. For mono inputs, the host downmixes stereo with `0.5 * (L + R)`; for mono outputs, it
+  duplicates channel 0 to both channels.
+- `set_transport` updates tempo, time signature, and play state in `ProcessContext`. `set_param`
+  updates the controller on the control thread and queues an offset-0 change, while `queue_param`
+  stays strictly audio-thread safe.
+- `get_state` and `set_state` serialize and restore arbitrary-size component and controller state,
+  `latency_frames()` and `tail()` report delay and tail, and `reset()` deactivates and reactivates
+  the component. Call `close()` to consume the linear `Plugin` handle and tear down the plugin. See
+  [vst3/README.md](vst3/README.md) for verification commands.
+
 ## Processor contract
 
 Every processor validates its configuration up front and runs synchronously on caller-owned slices:
@@ -387,7 +440,7 @@ workspace:
 | `stretch.blood`, `time_map.blood`, `onset.blood`, `formants.blood` | `Stretcher`, its curves, hit detection, and formant envelope |
 | `wav/` | `bruit.wav`: WAV reading and writing that keeps every checkpointed frame after a crash |
 | `device/` | `bruit.device`: sound card playback and recording through PortAudio |
-| `vst3/` | `bruit.vst3`: VST3 effect and instrument hosting over the VST 3.7/3.8 binary COM ABI |
+| `vst3/` | [`bruit.vst3`](vst3/README.md): VST3 effect and instrument hosting over the VST 3.7/3.8 binary COM ABI |
 | `*_tests.blood` | accuracy, block-partition, and `@budget(max_heap_allocs: 0)` tests beside each file |
 | `examples/render/` | capability-free (`caps: []`) consumer with one timed render per group of processors |
 | `FEATURES.md` | roadmap, comparison with Blood's `audio` package, and DSP rules |
